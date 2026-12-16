@@ -17,6 +17,45 @@ wget -N https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.s
 GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/wyx2685/v2node/cmd.version=$version' -s -w -buildid="
 ```
 
+## 审计上报（可选）
+
+在配置文件顶层加入 `Audit` 块后，每个节点会按周期把用户的流量、来源 IP、访问目标上报给分析端（如 v2board-analyzer），
+并按返回结果对用户下发临时限速。不配置或 `Enable` 为 `false` 时该功能完全关闭，行为与原来一致。
+
+```json
+{
+  "Log": { "Level": "info" },
+  "Nodes": [
+    { "ApiHost": "https://panel.example.com", "NodeID": 12, "ApiKey": "xxxx" }
+  ],
+  "Audit": {
+    "Enable": true,
+    "Endpoint": "https://analyzer.example.com/api/ingest/node",
+    "Token": "共享密钥",
+    "Interval": 60,
+    "MaxDestsPerUser": 50
+  }
+}
+```
+
+| 字段 | 说明 | 默认 |
+| --- | --- | --- |
+| `Enable` | 是否启用 | `false` |
+| `Endpoint` | 上报地址，为空时视为关闭 | - |
+| `Token` | 以 `Authorization: Bearer <Token>` 发送 | - |
+| `Interval` | 上报周期（秒），最小 10 | `60` |
+| `MaxDestsPerUser` | 每用户每周期上报的目标数（按连接数降序截断） | `50` |
+| `MaxUsers` | 每节点每周期最多跟踪的用户数 | `20000` |
+| `MaxIPsPerUser` | 每用户每周期最多记录的来源 IP 数 | `64` |
+| `Timeout` | 上报请求超时（秒），不超过半个周期 | `10` |
+
+说明：
+
+- 上报内容：`node_id`、`node_type`、`ts`、`interval`，以及每个用户本周期的 `up`/`down`（实际字节数，未乘倍率，独立计数，不影响向面板上报的流量）、来源 `ips`、目标 `dests`（`host` 优先使用嗅探到的 TLS SNI / HTTP Host，否则为目标 IP）。
+- 分析端响应 `{"limits":[{"uid":123,"speed_mbps":20,"expire":1765986400}]}` 时，对该用户在本节点设置临时限速，到期自动恢复；`speed_mbps` 为 `0` 表示立即解除；`expire` 为 `0` 时默认限速 24 小时；未出现在列表中的用户不变。临时限速不会放宽面板设置的用户限速。
+- 上报失败（超时、无法连接、非 2xx）只记录日志，本周期数据丢弃，不影响代理。
+- 经中转（如 relay-panel）接入时，需在中转开启 PROXY protocol，并在面板节点配置中开启 `acceptProxyProtocol`，这样上报的才是用户真实 IP。
+
 ## Stars 增长记录
 
 [![Stargazers over time](https://starchart.cc/wyx2685/v2node.svg?variant=adaptive)](https://starchart.cc/wyx2685/v2node)

@@ -98,6 +98,9 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 			u.SpeedLimit = modified[i].SpeedLimit
 			u.DeviceLimit = modified[i].DeviceLimit
 			l.UserLimitInfo.Store(format.UserTag(tag, modified[i].Uuid), u)
+			// 同时考虑仍在生效的临时限速
+			l.refreshSpeedBucket(format.UserTag(tag, modified[i].Uuid), u)
+			continue
 		}
 		limit := int64(determineSpeedLimit(l.SpeedLimit, modified[i].SpeedLimit)) * 1000000 / 8
 		if limit > 0 {
@@ -130,14 +133,72 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 }
 
 func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire time.Time) error {
-	if v, ok := l.UserLimitInfo.Load(format.UserTag(tag, uuid)); ok {
-		info := v.(*UserLimitInfo)
+	return l.setDynamicSpeedLimit(format.UserTag(tag, uuid), limit, expire)
+}
+
+func (l *Limiter) setDynamicSpeedLimit(taguuid string, limit int, expire time.Time) error {
+	v, ok := l.UserLimitInfo.Load(taguuid)
+	if !ok {
+		return errors.New("not found")
+	}
+	info := v.(*UserLimitInfo)
+	if limit <= 0 {
+		info.DynamicSpeedLimit = 0
+		info.ExpireTime = 0
+	} else {
 		info.DynamicSpeedLimit = limit
 		info.ExpireTime = expire.Unix()
-	} else {
+	}
+	l.refreshSpeedBucket(taguuid, info)
+	return nil
+}
+
+// SetDynamicSpeedLimitByUID 按 uid 设置临时限速（Mbps），limit=0 表示立即解除。
+func (l *Limiter) SetDynamicSpeedLimitByUID(uid int, limit int, expire time.Time) error {
+	found := false
+	l.UserLimitInfo.Range(func(key, value interface{}) bool {
+		if value.(*UserLimitInfo).UID == uid {
+			found = true
+			_ = l.setDynamicSpeedLimit(key.(string), limit, expire)
+		}
+		return true
+	})
+	if !found {
 		return errors.New("not found")
 	}
 	return nil
+}
+
+// ExpireDynamicSpeedLimits 清理已到期的临时限速，恢复到用户原本的限速。
+func (l *Limiter) ExpireDynamicSpeedLimits() {
+	now := time.Now().Unix()
+	l.UserLimitInfo.Range(func(key, value interface{}) bool {
+		u := value.(*UserLimitInfo)
+		if u.ExpireTime != 0 && u.ExpireTime < now {
+			u.DynamicSpeedLimit = 0
+			u.ExpireTime = 0
+			l.refreshSpeedBucket(key.(string), u)
+		}
+		return true
+	})
+}
+
+// 解除限速时把仍在使用的旧桶调到极大速率，已建立的连接也立即恢复
+const unlimitedBucketRate = int64(1) << 40
+
+// refreshSpeedBucket 根据当前限速信息更新（或移除）用户的限速桶，已建立的连接立即生效。
+func (l *Limiter) refreshSpeedBucket(taguuid string, u *UserLimitInfo) {
+	userLimit := determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
+	limit := int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
+	if limit > 0 {
+		if v, ok := l.SpeedLimiter.Load(taguuid); ok {
+			v.(*rate.DynamicBucket).Update(limit)
+		} else {
+			l.SpeedLimiter.Store(taguuid, rate.NewDynamicBucket(limit))
+		}
+	} else if v, ok := l.SpeedLimiter.LoadAndDelete(taguuid); ok {
+		v.(*rate.DynamicBucket).Update(unlimitedBucketRate)
+	}
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (DynamicBucket *rate.DynamicBucket, Reject bool) {
@@ -154,13 +215,11 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (Dynam
 		deviceLimit = u.DeviceLimit
 		uid = u.UID
 		if u.ExpireTime < time.Now().Unix() && u.ExpireTime != 0 {
-			if u.SpeedLimit != 0 {
-				userLimit = u.SpeedLimit
-				u.DynamicSpeedLimit = 0
-				u.ExpireTime = 0
-			} else {
-				l.UserLimitInfo.Delete(taguuid)
-			}
+			// 临时限速到期：恢复原限速（不能删除用户信息，否则该用户之后的连接都会被拒绝）
+			userLimit = u.SpeedLimit
+			u.DynamicSpeedLimit = 0
+			u.ExpireTime = 0
+			l.refreshSpeedBucket(taguuid, u)
 		} else {
 			userLimit = determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
 		}
@@ -239,4 +298,12 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 type UserIpList struct {
 	Uid    int      `json:"Uid"`
 	IpList []string `json:"Ips"`
+}
+
+// GetUID 返回 taguuid（tag|uuid）对应的 uid
+func (l *Limiter) GetUID(taguuid string) (int, bool) {
+	if v, ok := l.UserLimitInfo.Load(taguuid); ok {
+		return v.(*UserLimitInfo).UID, true
+	}
+	return 0, false
 }

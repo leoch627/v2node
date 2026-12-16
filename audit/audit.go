@@ -1,0 +1,138 @@
+// Package audit 采集每个节点、每个用户的审计数据（独立字节计数、来源 IP、目标地址），
+// 定期上报给分析端，并按返回的 limits 下发临时限速。
+//
+// 未配置或未启用 Audit 时，Get 始终返回 nil，调用方不做任何额外处理，行为与原来一致。
+package audit
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wyx2685/v2node/conf"
+)
+
+const (
+	DefaultInterval        = 60
+	MinInterval            = 10
+	DefaultMaxDestsPerUser = 50
+	DefaultMaxUsers        = 20000
+	DefaultMaxIPsPerUser   = 64
+	DefaultTimeout         = 10
+	// 每用户周期内最多跟踪的不同目标数 = MaxDestsPerUser * destTrackFactor（不少于 minDestTrack）
+	destTrackFactor = 4
+	minDestTrack    = 200
+	// 每节点周期内最多跟踪的目标条目总数
+	maxTotalDests = 200000
+	// 用户连续空闲多少个周期后从采集器中移除
+	idleRoundsBeforeEvict = 3
+)
+
+// Config 规范化后的配置
+type Config struct {
+	Endpoint        string
+	Token           string
+	Interval        time.Duration
+	MaxDestsPerUser int
+	MaxUsers        int
+	MaxIPsPerUser   int
+	Timeout         time.Duration
+}
+
+var (
+	enabled    atomic.Bool
+	cfgMu      sync.RWMutex
+	current    Config
+	collectors sync.Map // tag -> *Collector
+)
+
+// Normalize 校验并填充默认值；返回 false 表示功能关闭。
+func Normalize(c *conf.AuditConfig) (Config, bool) {
+	if c == nil || !c.Enable || c.Endpoint == "" {
+		return Config{}, false
+	}
+	out := Config{
+		Endpoint:        c.Endpoint,
+		Token:           c.Token,
+		Interval:        time.Duration(c.Interval) * time.Second,
+		MaxDestsPerUser: c.MaxDestsPerUser,
+		MaxUsers:        c.MaxUsers,
+		MaxIPsPerUser:   c.MaxIPsPerUser,
+		Timeout:         time.Duration(c.Timeout) * time.Second,
+	}
+	if c.Interval <= 0 {
+		out.Interval = DefaultInterval * time.Second
+	} else if c.Interval < MinInterval {
+		out.Interval = MinInterval * time.Second
+	}
+	if out.MaxDestsPerUser <= 0 {
+		out.MaxDestsPerUser = DefaultMaxDestsPerUser
+	}
+	if out.MaxUsers <= 0 {
+		out.MaxUsers = DefaultMaxUsers
+	}
+	if out.MaxIPsPerUser <= 0 {
+		out.MaxIPsPerUser = DefaultMaxIPsPerUser
+	}
+	if c.Timeout <= 0 {
+		out.Timeout = DefaultTimeout * time.Second
+	}
+	// 超时不超过半个周期，保证上报任务不会堆积，也不会触发任务超时重载
+	if out.Timeout > out.Interval/2 {
+		out.Timeout = out.Interval / 2
+	}
+	return out, true
+}
+
+// Init 根据配置开启或关闭审计功能。启动和重载配置时调用。
+func Init(c *conf.AuditConfig) {
+	cfg, ok := Normalize(c)
+	cfgMu.Lock()
+	current = cfg
+	cfgMu.Unlock()
+	enabled.Store(ok)
+	if !ok {
+		collectors.Range(func(k, _ any) bool {
+			collectors.Delete(k)
+			return true
+		})
+	}
+}
+
+// Enabled 审计功能是否开启
+func Enabled() bool {
+	return enabled.Load()
+}
+
+// CurrentConfig 返回当前配置（仅在 Enabled 时有意义）
+func CurrentConfig() Config {
+	cfgMu.RLock()
+	defer cfgMu.RUnlock()
+	return current
+}
+
+// Register 为节点 tag 创建采集器。功能关闭时返回 nil。
+func Register(tag string, resolveUID func(email string) (int, bool)) *Collector {
+	if !enabled.Load() {
+		return nil
+	}
+	c := NewCollector(CurrentConfig(), resolveUID)
+	collectors.Store(tag, c)
+	return c
+}
+
+// Unregister 移除节点采集器
+func Unregister(tag string) {
+	collectors.Delete(tag)
+}
+
+// Get 返回 tag 对应的采集器；功能关闭或未注册时返回 nil（热路径，开销极小）。
+func Get(tag string) *Collector {
+	if !enabled.Load() {
+		return nil
+	}
+	if v, ok := collectors.Load(tag); ok {
+		return v.(*Collector)
+	}
+	return nil
+}

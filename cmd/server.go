@@ -11,6 +11,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/wyx2685/v2node/audit"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core"
 	"github.com/wyx2685/v2node/limiter"
@@ -80,6 +81,8 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	//init limiter
 	limiter.Init()
+	//init audit (optional)
+	audit.Init(c.Audit)
 	//get node info
 	nodes, err := node.New(c.NodeConfigs)
 	if err != nil {
@@ -180,6 +183,8 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 			log.SetOutput(f)
 		}
 	}
+
+	audit.Init(newConf.Audit)
 
 	newNodes, err := node.New(newConf.NodeConfigs)
 	if err != nil {

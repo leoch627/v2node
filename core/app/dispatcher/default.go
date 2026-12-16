@@ -4,10 +4,12 @@ package dispatcher
 
 import (
 	"context"
+	stdnet "net"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/wyx2685/v2node/audit"
 	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/rate"
 	"github.com/wyx2685/v2node/limiter"
@@ -220,8 +222,14 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		}
 
 		ts := t.GetCounter(user.Email)
-		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		var upcounter, downcounter stats.Counter = &counter.XrayTrafficCounter{V: &ts.UpCounter}, &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		// 审计：独立计数，不改变原有计数器（未启用时 audit.Get 返回 nil）
+		if ac := audit.Get(sessionInbound.Tag); ac != nil {
+			if conn := ac.OnConnect(user.Email, sourceIP(sessionInbound)); conn != nil {
+				upcounter = &audit.TeeCounter{Counter: upcounter, Audit: conn.Up}
+				downcounter = &audit.TeeCounter{Counter: downcounter, Audit: conn.Down}
+			}
+		}
 		inboundLink.Writer = &dispatcher.SizeStatWriter{
 			Counter: upcounter,
 			Writer:  inboundLink.Writer,
@@ -400,10 +408,19 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		}
 
 		ts := t.GetCounter(user.Email)
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		var downcounter stats.Counter = &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		var auditUp stats.Counter
+		// 审计：独立计数，不改变原有计数器（未启用时 audit.Get 返回 nil）
+		if ac := audit.Get(sessionInbound.Tag); ac != nil {
+			if conn := ac.OnConnect(user.Email, sourceIP(sessionInbound)); conn != nil {
+				auditUp = conn.Up
+				downcounter = &audit.TeeCounter{Counter: downcounter, Audit: conn.Down}
+			}
+		}
 		outbound.Reader = &CounterReader{
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
 			Counter: &ts.UpCounter,
+			Extra:   auditUp,
 		}
 		lm.AddLink(managedWriter, outbound.Reader)
 		outbound.Writer = &dispatcher.SizeStatWriter{
@@ -504,7 +521,38 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
+// sourceIP 返回入站来源 IP（经 PROXY protocol 时为真实客户端 IP）
+func sourceIP(in *session.Inbound) stdnet.IP {
+	if in == nil || in.Source.Address == nil || !in.Source.Address.Family().IsIP() {
+		return nil
+	}
+	return in.Source.Address.IP()
+}
+
+// auditDestination 记录用户本次连接的目标（嗅探覆盖后的 destination，优先为域名）
+func auditDestination(ctx context.Context, destination net.Destination) {
+	if !audit.Enabled() {
+		return
+	}
+	in := session.InboundFromContext(ctx)
+	if in == nil || in.User == nil || in.User.Email == "" {
+		return
+	}
+	ac := audit.Get(in.Tag)
+	if ac == nil || destination.Address == nil {
+		return
+	}
+	var host string
+	if destination.Address.Family().IsIP() {
+		host = destination.Address.IP().String() // IPv6 不带方括号
+	} else {
+		host = destination.Address.Domain()
+	}
+	ac.OnDest(in.User.Email, host, uint32(destination.Port), destination.Network.SystemString())
+}
+
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+	auditDestination(ctx, destination)
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 

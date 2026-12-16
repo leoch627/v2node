@@ -12,6 +12,8 @@ var _ buf.TimeoutReader = (*CounterReader)(nil)
 type CounterReader struct {
 	Reader  buf.TimeoutReader
 	Counter *atomic.Int64
+	// Extra 可选的附加计数器（审计用），为 nil 时不计
+	Extra interface{ Add(int64) int64 }
 }
 
 func (c *CounterReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
@@ -21,6 +23,9 @@ func (c *CounterReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, 
 	}
 	if mb.Len() > 0 {
 		c.Counter.Add(int64(mb.Len()))
+		if c.Extra != nil {
+			c.Extra.Add(int64(mb.Len()))
+		}
 	}
 	return mb, nil
 }
@@ -32,6 +37,9 @@ func (c *CounterReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 	if mb.Len() > 0 {
 		c.Counter.Add(int64(mb.Len()))
+		if c.Extra != nil {
+			c.Extra.Add(int64(mb.Len()))
+		}
 	}
 	return mb, nil
 }
