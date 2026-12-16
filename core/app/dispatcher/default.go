@@ -182,9 +182,12 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
+		// 启用审计的节点之后可能被下发临时限速：始终挂载用户的限速桶（不限速时不等待），
+		// 让限速对已建立的长连接同样生效。代价是这些节点上的连接不再走 splice。
 		w, reject := limit.CheckLimit(user.Email,
 			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
+			sessionInbound.Source.Network == net.Network_TCP,
+			audit.Get(sessionInbound.Tag) != nil)
 		if reject {
 			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
 			common.Close(outboundLink.Writer)
@@ -372,9 +375,12 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
+		// 启用审计的节点之后可能被下发临时限速：始终挂载用户的限速桶（不限速时不等待），
+		// 让限速对已建立的长连接同样生效。代价是这些节点上的连接不再走 splice。
 		w, reject := limit.CheckLimit(user.Email,
 			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
+			sessionInbound.Source.Network == net.Network_TCP,
+			audit.Get(sessionInbound.Tag) != nil)
 		if reject {
 			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
 			common.Close(outbound.Writer)

@@ -26,7 +26,7 @@ func bucketRate(t *testing.T, l *Limiter, uuid string) float64 {
 	if !ok {
 		return 0
 	}
-	return v.(*rate.DynamicBucket).Get().Rate()
+	return v.(*rate.DynamicBucket).Rate()
 }
 
 func TestSetDynamicSpeedLimitByUID(t *testing.T) {
@@ -42,24 +42,25 @@ func TestSetDynamicSpeedLimitByUID(t *testing.T) {
 	if r := bucketRate(t, l, "u1"); r != 20*1000000/8 {
 		t.Fatalf("bucket rate %v", r)
 	}
-	w, reject := l.CheckLimit(tu1, "1.2.3.4", true)
+	w, reject := l.CheckLimit(tu1, "1.2.3.4", true, false)
 	if reject || w == nil {
 		t.Fatal("limited user should get bucket and not be rejected")
 	}
 	// 已有连接持有的桶被更新
 	_ = l.SetDynamicSpeedLimitByUID(1, 5, time.Now().Add(time.Hour))
-	if w.Get().Rate() != 5*1000000/8 {
-		t.Fatalf("existing bucket not updated: %v", w.Get().Rate())
+	if w.Rate() != 5*1000000/8 {
+		t.Fatalf("existing bucket not updated: %v", w.Rate())
 	}
 	// speed 0 => 立即解除，旧桶放开
 	_ = l.SetDynamicSpeedLimitByUID(1, 0, time.Time{})
-	if _, ok := l.SpeedLimiter.Load(tu1); ok {
-		t.Fatal("bucket should be removed")
+	// 桶保留在 map 中（已建立连接持有同一指针），速率改为不限速
+	if v, ok := l.SpeedLimiter.Load(tu1); !ok || v.(*rate.DynamicBucket) != w {
+		t.Fatal("bucket must be kept in place, not replaced")
 	}
-	if w.Get().Rate() < 1e12 {
+	if w.Get() != nil {
 		t.Fatal("old bucket should be released")
 	}
-	if w, reject := l.CheckLimit(tu1, "1.2.3.4", true); reject || w != nil {
+	if w, reject := l.CheckLimit(tu1, "1.2.3.4", true, false); reject || w != nil {
 		t.Fatal("cleared user should be unlimited")
 	}
 
@@ -81,14 +82,14 @@ func TestDynamicSpeedLimitExpiry(t *testing.T) {
 
 	// 已过期的限速：CheckLimit 时恢复，且用户不能被拒绝（旧实现会删除用户信息导致拒绝连接）
 	_ = l.UpdateDynamicSpeedLimit(testTag, "u1", 10, time.Now().Add(-time.Second))
-	w, reject := l.CheckLimit(tu1, "1.2.3.4", true)
+	w, reject := l.CheckLimit(tu1, "1.2.3.4", true, false)
 	if reject {
 		t.Fatal("user must not be rejected after dynamic limit expires")
 	}
 	if w != nil {
 		t.Fatal("user without panel limit should be unlimited after expiry")
 	}
-	if _, reject := l.CheckLimit(tu1, "1.2.3.4", true); reject {
+	if _, reject := l.CheckLimit(tu1, "1.2.3.4", true, false); reject {
 		t.Fatal("user must not be rejected on following connections")
 	}
 
@@ -126,19 +127,19 @@ func TestDynamicSpeedLimitExpiryTimer(t *testing.T) {
 	if err := l.SetDynamicSpeedLimitByUID(1, 10, time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	w, _ := l.CheckLimit(tu1, "1.2.3.4", true)
-	if w == nil || w.Get().Rate() != 10*1000000/8 {
+	w, _ := l.CheckLimit(tu1, "1.2.3.4", true, false)
+	if w == nil || w.Rate() != 10*1000000/8 {
 		t.Fatal("expected capped bucket")
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for w.Get().Rate() < 1e12 {
+	for w.Get() != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("live bucket not released at expiry without sweep")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, ok := l.SpeedLimiter.Load(tu1); ok {
-		t.Fatal("bucket should be removed after expiry")
+	if v, ok := l.SpeedLimiter.Load(tu1); !ok || v.(*rate.DynamicBucket) != w {
+		t.Fatal("bucket must be kept in place after expiry")
 	}
 	l.mu.Lock()
 	n := len(l.expireTimers)
@@ -160,7 +161,7 @@ func TestDynamicSpeedLimitExpireEquality(t *testing.T) {
 	v, _ := l.UserLimitInfo.Load(tu1)
 	v.(*UserLimitInfo).ExpireTime = time.Now().Unix()
 	l.mu.Unlock()
-	if w, reject := l.CheckLimit(tu1, "1.2.3.4", true); reject || w != nil {
+	if w, reject := l.CheckLimit(tu1, "1.2.3.4", true, false); reject || w != nil {
 		t.Fatal("limit with expire == now should be treated as expired")
 	}
 }
@@ -208,7 +209,7 @@ func TestDynamicSpeedLimitConcurrent(t *testing.T) {
 		_ = l.SetDynamicSpeedLimitByUID(1, 10+i%5, exp)
 	})
 	run(func(int) { l.ExpireDynamicSpeedLimits() })
-	run(func(int) { l.CheckLimit(tu1, "1.2.3.4", true) })
+	run(func(int) { l.CheckLimit(tu1, "1.2.3.4", true, false) })
 	run(func(i int) {
 		l.UpdateUser(testTag, nil, nil, []panel.UserInfo{{Id: 1, Uuid: "u1", SpeedLimit: i % 3 * 50}})
 	})
@@ -220,7 +221,71 @@ func TestDynamicSpeedLimitConcurrent(t *testing.T) {
 	_ = l.SetDynamicSpeedLimitByUID(1, 7, time.Now().Add(time.Hour))
 	l.UpdateUser(testTag, nil, nil, []panel.UserInfo{{Id: 1, Uuid: "u1"}})
 	l.ExpireDynamicSpeedLimits()
-	if w, _ := l.CheckLimit(tu1, "1.2.3.4", true); w == nil || w.Get().Rate() != 7*1000000/8 {
+	if w, _ := l.CheckLimit(tu1, "1.2.3.4", true, false); w == nil || w.Rate() != 7*1000000/8 {
 		t.Fatal("renewed cap lost after concurrent updates")
+	}
+}
+
+// 启用审计：不限速时建立的连接也挂载稳定的桶，之后下发的限速对该连接生效
+func TestCapAppliesToConnOpenedWhileUnlimited(t *testing.T) {
+	l := newTestLimiter()
+	tu1 := format.UserTag(testTag, "u1")
+	w, reject := l.CheckLimit(tu1, "1.2.3.4", true, true)
+	if reject || w == nil {
+		t.Fatal("audit-enabled connection must get a bucket even when unlimited")
+	}
+	if w.Get() != nil {
+		t.Fatal("bucket should be unlimited (no waiting)")
+	}
+	_ = l.SetDynamicSpeedLimitByUID(1, 20, time.Now().Add(time.Hour))
+	if w.Rate() != 20*1000000/8 {
+		t.Fatalf("cap not applied to open connection: %v", w.Rate())
+	}
+	// 同一用户的后续连接拿到同一个桶
+	if w2, _ := l.CheckLimit(tu1, "1.2.3.4", true, true); w2 != w {
+		t.Fatal("bucket must be stable per user")
+	}
+	// 审计未启用：保持原有行为，不限速时不挂载桶
+	if w3, _ := l.CheckLimit(format.UserTag(testTag, "u1"), "1.2.3.4", true, false); w3 == nil {
+		t.Fatal("capped user should still get bucket when audit disabled")
+	}
+}
+
+// 解除后重新限速：连接保持打开，两次限速都作用于同一个桶
+func TestReleaseThenReapplyWhileConnOpen(t *testing.T) {
+	for _, always := range []bool{true, false} {
+		l := newTestLimiter()
+		tu1 := format.UserTag(testTag, "u1")
+		_ = l.SetDynamicSpeedLimitByUID(1, 10, time.Now().Add(time.Hour))
+		w, _ := l.CheckLimit(tu1, "1.2.3.4", true, always)
+		if w == nil || w.Rate() != 10*1000000/8 {
+			t.Fatal("expected capped bucket")
+		}
+		_ = l.SetDynamicSpeedLimitByUID(1, 0, time.Time{})
+		if w.Get() != nil {
+			t.Fatal("release should make open connection unlimited")
+		}
+		_ = l.SetDynamicSpeedLimitByUID(1, 5, time.Now().Add(time.Hour))
+		if w.Rate() != 5*1000000/8 {
+			t.Fatalf("re-applied cap not seen by open connection: %v", w.Rate())
+		}
+		// 到期后再限速同样生效
+		l.mu.Lock()
+		v, _ := l.UserLimitInfo.Load(tu1)
+		v.(*UserLimitInfo).ExpireTime = time.Now().Unix() - 1
+		l.mu.Unlock()
+		l.ExpireDynamicSpeedLimits()
+		if w.Get() != nil {
+			t.Fatal("expiry should release open connection")
+		}
+		_ = l.SetDynamicSpeedLimitByUID(1, 3, time.Now().Add(time.Hour))
+		if w.Rate() != 3*1000000/8 {
+			t.Fatalf("cap after expiry not seen by open connection: %v", w.Rate())
+		}
+		// 面板限速变化同样原地更新
+		l.UpdateUser(testTag, nil, nil, []panel.UserInfo{{Id: 1, Uuid: "u1", SpeedLimit: 2}})
+		if w.Rate() != 2*1000000/8 {
+			t.Fatalf("panel limit change not applied in place: %v", w.Rate())
+		}
 	}
 }

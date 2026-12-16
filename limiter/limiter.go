@@ -97,7 +97,10 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 		l.stopExpireTimerLocked(format.UserTag(tag, deleted[i].Uuid))
 		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
-		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
+		if v, ok := l.SpeedLimiter.LoadAndDelete(format.UserTag(tag, deleted[i].Uuid)); ok {
+			// 用户已删除：放开仍持有该桶的连接（连接本身由上层断开）
+			v.(*rate.DynamicBucket).Update(0)
+		}
 		delete(l.UUIDtoUID, deleted[i].Uuid)
 		delete(l.AliveList, deleted[i].Id)
 	}
@@ -112,17 +115,7 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 			continue
 		}
 		limit := int64(determineSpeedLimit(l.SpeedLimit, modified[i].SpeedLimit)) * 1000000 / 8
-		if limit > 0 {
-			if v, ok := l.SpeedLimiter.Load(format.UserTag(tag, modified[i].Uuid)); ok {
-				d := v.(*rate.DynamicBucket)
-				d.Update(limit)
-			} else {
-				d := rate.NewDynamicBucket(limit)
-				l.SpeedLimiter.Store(format.UserTag(tag, modified[i].Uuid), d)
-			}
-		} else {
-			l.SpeedLimiter.Delete(format.UserTag(tag, modified[i].Uuid))
-		}
+		l.setBucketRateLocked(format.UserTag(tag, modified[i].Uuid), limit)
 	}
 	for i := range added {
 		userLimit := &UserLimitInfo{
@@ -260,25 +253,32 @@ func (l *Limiter) ExpireDynamicSpeedLimits() {
 	})
 }
 
-// 解除限速时把仍在使用的旧桶调到极大速率，已建立的连接也立即恢复
-const unlimitedBucketRate = int64(1) << 40
-
-// refreshSpeedBucketLocked 根据当前限速信息更新（或移除）用户的限速桶，已建立的连接立即生效。调用方持有 mu。
+// refreshSpeedBucketLocked 根据当前限速信息原地更新用户的限速桶，已建立的连接立即生效。调用方持有 mu。
 func (l *Limiter) refreshSpeedBucketLocked(taguuid string, u *UserLimitInfo) {
+	l.setBucketRateLocked(taguuid, l.effectiveRate(u))
+}
+
+// effectiveRate 用户当前生效的速率（字节/秒），<=0 表示不限速
+func (l *Limiter) effectiveRate(u *UserLimitInfo) int64 {
 	userLimit := determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
-	limit := int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
-	if limit > 0 {
-		if v, ok := l.SpeedLimiter.Load(taguuid); ok {
-			v.(*rate.DynamicBucket).Update(limit)
-		} else {
-			l.SpeedLimiter.Store(taguuid, rate.NewDynamicBucket(limit))
-		}
-	} else if v, ok := l.SpeedLimiter.LoadAndDelete(taguuid); ok {
-		v.(*rate.DynamicBucket).Update(unlimitedBucketRate)
+	return int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
+}
+
+// setBucketRateLocked 原地设置用户桶的速率。桶一旦创建就不会被替换或移出 map（用户删除除外），
+// 因为已建立的连接持有该指针：解除限速只把速率改为不限速，之后重新限速时这些连接同样生效。
+// 无限速且尚无桶时不创建，保持原有行为。调用方持有 mu。
+func (l *Limiter) setBucketRateLocked(taguuid string, limit int64) {
+	if v, ok := l.SpeedLimiter.Load(taguuid); ok {
+		v.(*rate.DynamicBucket).Update(limit)
+	} else if limit > 0 {
+		l.SpeedLimiter.Store(taguuid, rate.NewDynamicBucket(limit))
 	}
 }
 
-func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (DynamicBucket *rate.DynamicBucket, Reject bool) {
+// CheckLimit 检查设备数限制并返回用户的限速桶。alwaysBucket 为 true（节点启用审计，之后可能被下发临时限速）时，
+// 即使当前不限速也返回该用户稳定的桶（速率为不限速），使之后下发的限速对已建立的连接同样生效；
+// 为 false 时无限速返回 nil，与原有行为一致。
+func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool, alwaysBucket bool) (DynamicBucket *rate.DynamicBucket, Reject bool) {
 	// check if ipv4 mapped ipv6
 	ip = strings.TrimPrefix(ip, "::ffff:")
 
@@ -328,11 +328,11 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (Dynam
 		}
 	}
 
-	return l.speedBucket(taguuid), false
+	return l.speedBucket(taguuid, alwaysBucket), false
 }
 
-// speedBucket 在锁内按当前限速返回（必要时创建）用户的限速桶，无限速时返回 nil。
-func (l *Limiter) speedBucket(taguuid string) *rate.DynamicBucket {
+// speedBucket 在锁内按当前限速返回（必要时创建）用户的限速桶；无限速且 alwaysBucket 为 false 时返回 nil。
+func (l *Limiter) speedBucket(taguuid string, alwaysBucket bool) *rate.DynamicBucket {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	v, ok := l.UserLimitInfo.Load(taguuid)
@@ -344,12 +344,12 @@ func (l *Limiter) speedBucket(taguuid string) *rate.DynamicBucket {
 		// 临时限速到期（now >= expire）：恢复原限速，不能删除用户信息，否则该用户之后的连接都会被拒绝
 		l.clearExpiredLocked(taguuid, u)
 	}
-	userLimit := determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
-	limit := int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
-	if limit <= 0 {
+	limit := l.effectiveRate(u)
+	if limit <= 0 && !alwaysBucket {
 		return nil
 	}
 	if v, ok := l.SpeedLimiter.Load(taguuid); ok {
+		// 桶的速率由 setBucketRateLocked 随限速变化原地维护
 		return v.(*rate.DynamicBucket)
 	}
 	d := rate.NewDynamicBucket(limit)
