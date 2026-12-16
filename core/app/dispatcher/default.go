@@ -427,6 +427,8 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
 			Counter: &ts.UpCounter,
 			Extra:   auditUp,
+			// 上行同样消耗用户限速桶（与 getLink 双向限速一致）；w 为 nil 或不限速时不等待
+			Limiter: w,
 		}
 		lm.AddLink(managedWriter, outbound.Reader)
 		outbound.Writer = &dispatcher.SizeStatWriter{
