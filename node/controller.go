@@ -26,7 +26,7 @@ type Controller struct {
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
 	renewCertPeriodic       *task.Task
-	auditPeriodic           *task.Task
+	auditLoop               *auditLoop
 	auditReporter           *audit.Reporter
 }
 

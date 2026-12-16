@@ -5,10 +5,14 @@
 package audit
 
 import (
+	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/wyx2685/v2node/conf"
 )
 
@@ -19,6 +23,10 @@ const (
 	DefaultMaxUsers        = 20000
 	DefaultMaxIPsPerUser   = 64
 	DefaultTimeout         = 10
+	// MaxTimeout 上报请求超时上限（秒）；同时不超过半个周期
+	MaxTimeout = 30
+	// FirstReportDelay 节点启动（含重载）后首次上报的延迟：立即上报，使分析端重新下发的限速尽快恢复
+	FirstReportDelay = 0 * time.Second
 	// 每用户周期内最多跟踪的不同目标数 = MaxDestsPerUser * destTrackFactor（不少于 minDestTrack）
 	destTrackFactor = 4
 	minDestTrack    = 200
@@ -77,7 +85,10 @@ func Normalize(c *conf.AuditConfig) (Config, bool) {
 	if c.Timeout <= 0 {
 		out.Timeout = DefaultTimeout * time.Second
 	}
-	// 超时不超过半个周期，保证上报任务不会堆积，也不会触发任务超时重载
+	if out.Timeout > MaxTimeout*time.Second {
+		out.Timeout = MaxTimeout * time.Second
+	}
+	// 超时不超过半个周期，保证上报不会堆积
 	if out.Timeout > out.Interval/2 {
 		out.Timeout = out.Interval / 2
 	}
@@ -91,6 +102,9 @@ func Init(c *conf.AuditConfig) {
 	current = cfg
 	cfgMu.Unlock()
 	enabled.Store(ok)
+	if ok && InsecureEndpoint(cfg.Endpoint) {
+		log.Warnf("Audit endpoint %s is not https: the token and user data are sent in plaintext; use https unless the analyzer is on localhost", redactURL(cfg.Endpoint))
+	}
 	if !ok {
 		collectors.Range(func(k, _ any) bool {
 			collectors.Delete(k)
@@ -135,4 +149,32 @@ func Get(tag string) *Collector {
 		return v.(*Collector)
 	}
 	return nil
+}
+
+// InsecureEndpoint 地址不是 https 且不是本机回环地址时返回 true
+func InsecureEndpoint(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return true
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
+}
+
+// redactURL 日志中只保留 scheme://host/path
+func redactURL(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "(invalid url)"
+	}
+	return u.Scheme + "://" + u.Host + u.Path
 }

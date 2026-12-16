@@ -20,13 +20,20 @@ type userEntry struct {
 	up   atomic.Int64
 	down atomic.Int64
 	dead atomic.Bool
+	// active 本周期是否有活动（新连接、目标或字节），用于按“本周期活跃用户数”计算上限
+	active atomic.Bool
 	// 以下字段由 Collector.mu 保护
 	ips   map[string]struct{}
 	dests map[destKey]int
 	idle  int
 }
 
+type residual struct{ up, down int64 }
+
 // Collector 单个节点（tag）的审计数据采集器
+//
+// 用户上限按“本周期活跃用户数”计算：空闲（本周期无活动）的条目在新用户需要名额时会被让出，
+// 因此空闲用户不会长期占住名额。条目总数始终不超过 maxUsers。
 type Collector struct {
 	mu           sync.Mutex
 	users        map[string]*userEntry // key: 用户 email（tag|uuid）
@@ -36,6 +43,12 @@ type Collector struct {
 	maxDests     int // 上报时每用户截断数
 	maxDestTrack int // 周期内每用户跟踪数
 	resolveUID   func(email string) (int, bool)
+
+	activeN atomic.Int64  // 本周期活跃条目数
+	gen     atomic.Uint64 // 周期序号，每次 Snapshot 加一
+	// 以下由 mu 保护
+	evictQ []string            // 可让出名额的候选（上周期结束时的条目，最久空闲的在前）
+	carry  map[string]residual // 被让出名额的条目残留的字节，下次 Snapshot 上报
 }
 
 // NewCollector 创建采集器
@@ -56,15 +69,47 @@ func NewCollector(cfg Config, resolveUID func(email string) (int, bool)) *Collec
 		maxDests:     cfg.MaxDestsPerUser,
 		maxDestTrack: max(cfg.MaxDestsPerUser*destTrackFactor, minDestTrack),
 		resolveUID:   resolveUID,
+		carry:        make(map[string]residual),
 	}
 }
 
-// entryLocked 获取或创建用户条目，超过用户数上限时返回 nil。调用方需持有 mu。
+func (c *Collector) markActive(e *userEntry) {
+	if !e.active.Load() && e.active.CompareAndSwap(false, true) {
+		c.activeN.Add(1)
+	}
+}
+
+// evictIdleLocked 让出一个本周期未活跃的条目的名额。调用方需持有 mu。
+func (c *Collector) evictIdleLocked() bool {
+	for len(c.evictQ) > 0 {
+		email := c.evictQ[0]
+		c.evictQ = c.evictQ[1:]
+		e, ok := c.users[email]
+		if !ok || e.active.Load() {
+			continue
+		}
+		e.dead.Store(true)
+		delete(c.users, email)
+		// 标记回收后再取一次残留，与 counter.Add 配合保证字节不丢不重
+		if ru, rd := e.up.Swap(0), e.down.Swap(0); ru != 0 || rd != 0 {
+			r := c.carry[email]
+			c.carry[email] = residual{up: r.up + ru, down: r.down + rd}
+		}
+		return true
+	}
+	return false
+}
+
+// entryLocked 获取或创建用户条目并标记为本周期活跃；本周期活跃用户已达上限时返回 nil。调用方需持有 mu。
 func (c *Collector) entryLocked(email string) *userEntry {
 	if e, ok := c.users[email]; ok {
+		c.markActive(e)
 		return e
 	}
-	if len(c.users) >= c.maxUsers {
+	if c.activeN.Load() >= int64(c.maxUsers) {
+		return nil
+	}
+	if len(c.users) >= c.maxUsers && !c.evictIdleLocked() {
 		return nil
 	}
 	e := &userEntry{
@@ -72,12 +117,25 @@ func (c *Collector) entryLocked(email string) *userEntry {
 		dests: make(map[destKey]int, 8),
 	}
 	c.users[email] = e
+	c.markActive(e)
 	return e
 }
 
-func (c *Collector) entry(email string) *userEntry {
+func (c *Collector) addIPLocked(e *userEntry, ip string) {
+	if ip == "" {
+		return
+	}
+	if _, ok := e.ips[ip]; !ok && len(e.ips) < c.maxIPs {
+		e.ips[ip] = struct{}{}
+	}
+}
+
+func (c *Collector) entry(email, ip string) *userEntry {
 	c.mu.Lock()
 	e := c.entryLocked(email)
+	if e != nil {
+		c.addIPLocked(e, ip)
+	}
 	c.mu.Unlock()
 	return e
 }
@@ -88,28 +146,27 @@ type Conn struct {
 	Down stats.Counter
 }
 
-// OnConnect 记录用户新连接及来源 IP，返回该连接的字节计数器。超过用户数上限时返回 nil。
+// OnConnect 记录用户新连接及来源 IP，返回该连接的字节计数器（始终非 nil）。
+// 本周期活跃用户已达上限时计数器先不计数，之后有名额（如下个周期）时自动开始计数。
 func (c *Collector) OnConnect(email string, ip net.IP) *Conn {
-	c.mu.Lock()
-	e := c.entryLocked(email)
-	if e == nil {
-		c.mu.Unlock()
-		return nil
-	}
+	var s string
 	if ip != nil {
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
 		}
-		s := ip.String()
-		if _, ok := e.ips[s]; !ok && len(e.ips) < c.maxIPs {
-			e.ips[s] = struct{}{}
-		}
+		s = ip.String()
 	}
-	c.mu.Unlock()
-	up := &counter{c: c, email: email, up: true}
-	up.e.Store(e)
-	down := &counter{c: c, email: email}
-	down.e.Store(e)
+	e := c.entry(email, s)
+	up := &counter{c: c, email: email, ip: s, up: true}
+	down := &counter{c: c, email: email, ip: s}
+	if e != nil {
+		up.e.Store(e)
+		down.e.Store(e)
+	} else {
+		g := c.gen.Load() + 1
+		up.failGen.Store(g)
+		down.failGen.Store(g)
+	}
 	return &Conn{Up: up, Down: down}
 }
 
@@ -150,8 +207,18 @@ func (c *Collector) Snapshot() []UserReport {
 		ips   map[string]struct{}
 		dests map[destKey]int
 	}
-	items := make([]item, 0, len(c.users))
+	items := make([]item, 0, len(c.users)+len(c.carry))
+	for email, r := range c.carry {
+		items = append(items, item{email: email, up: r.up, down: r.down})
+	}
+	clear(c.carry)
+	type cand struct {
+		email string
+		idle  int
+	}
+	cands := make([]cand, 0, len(c.users))
 	for email, e := range c.users {
+		e.active.Store(false)
 		up := e.up.Swap(0)
 		down := e.down.Swap(0)
 		if up == 0 && down == 0 && len(e.ips) == 0 && len(e.dests) == 0 {
@@ -163,17 +230,29 @@ func (c *Collector) Snapshot() []UserReport {
 				if ru, rd := e.up.Swap(0), e.down.Swap(0); ru != 0 || rd != 0 {
 					items = append(items, item{email: email, up: ru, down: rd})
 				}
+				continue
 			}
+			cands = append(cands, cand{email, e.idle})
 			continue
 		}
 		e.idle = 0
+		cands = append(cands, cand{email, 0})
 		items = append(items, item{email: email, up: up, down: down, ips: e.ips, dests: e.dests})
 		e.ips = make(map[string]struct{}, 2)
 		e.dests = make(map[destKey]int, 8)
 	}
+	// 新周期：所有条目先视为未活跃，需要名额时最久空闲的优先让出
+	sort.Slice(cands, func(i, j int) bool { return cands[i].idle > cands[j].idle })
+	c.evictQ = c.evictQ[:0]
+	for _, cd := range cands {
+		c.evictQ = append(c.evictQ, cd.email)
+	}
+	c.activeN.Store(0)
+	c.gen.Add(1)
 	c.totalDests = 0
 	c.mu.Unlock()
 
+	merged := make(map[string]int, len(items))
 	reports := make([]UserReport, 0, len(items))
 	for _, it := range items {
 		uid, ok := 0, false
@@ -181,6 +260,12 @@ func (c *Collector) Snapshot() []UserReport {
 			uid, ok = c.resolveUID(it.email)
 		}
 		if !ok {
+			continue
+		}
+		if i, dup := merged[it.email]; dup {
+			// 同一用户的残留与本周期数据合并
+			reports[i].Up += it.up
+			reports[i].Down += it.down
 			continue
 		}
 		r := UserReport{
@@ -194,6 +279,7 @@ func (c *Collector) Snapshot() []UserReport {
 			r.IPs = append(r.IPs, ip)
 		}
 		sort.Strings(r.IPs)
+		merged[it.email] = len(reports)
 		reports = append(reports, r)
 	}
 	sort.Slice(reports, func(i, j int) bool { return reports[i].UID < reports[j].UID })
@@ -252,12 +338,15 @@ func topDests(m map[destKey]int, limit int) []Dest {
 	return ds
 }
 
-// counter 审计字节计数器。条目被回收后自动重新获取，避免长连接计数丢失。
+// counter 审计字节计数器。条目被回收后自动重新获取，避免长连接计数丢失；
+// 创建时没有名额的计数器在之后有名额时（每个周期最多尝试一次）开始计数。
 type counter struct {
-	c     *Collector
-	email string
-	up    bool
-	e     atomic.Pointer[userEntry]
+	c       *Collector
+	email   string
+	ip      string
+	up      bool
+	e       atomic.Pointer[userEntry]
+	failGen atomic.Uint64 // 上次获取条目失败时的周期序号+1，同一周期内不再重试
 }
 
 var _ stats.Counter = (*counter)(nil)
@@ -269,16 +358,23 @@ func (t *counter) pick(e *userEntry) *atomic.Int64 {
 	return &e.down
 }
 
-// current 返回当前有效条目，已被回收时重新获取（超过用户上限时为 nil）
+// current 返回当前有效条目，已被回收或尚未获得名额时重新获取（无名额时为 nil）
 func (t *counter) current() *userEntry {
 	e := t.e.Load()
-	if e == nil || e.dead.Load() {
-		e = t.c.entry(t.email)
-		if e == nil {
-			return nil
-		}
-		t.e.Store(e)
+	if e != nil && !e.dead.Load() {
+		t.c.markActive(e)
+		return e
 	}
+	g := t.c.gen.Load() + 1
+	if t.failGen.Load() == g {
+		return nil
+	}
+	e = t.c.entry(t.email, t.ip)
+	if e == nil {
+		t.failGen.Store(g)
+		return nil
+	}
+	t.e.Store(e)
 	return e
 }
 
@@ -293,7 +389,7 @@ func (t *counter) Add(delta int64) int64 {
 		if !e.dead.Load() {
 			return r
 		}
-		// 条目在累加期间被回收：把残留迁移到新条目（与 Snapshot 的二次 Swap 互斥计数）
+		// 条目在累加期间被回收：把残留迁移到新条目（与回收方的二次 Swap 互斥计数）
 		if delta = v.Swap(0); delta == 0 {
 			return r
 		}

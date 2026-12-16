@@ -95,8 +95,11 @@ func TestCollectAggregate(t *testing.T) {
 
 	b := c.OnConnect("t|b", nil)
 	b.Down.Add(7)
-	if c.OnConnect("t|c", nil) != nil {
-		t.Fatal("MaxUsers=2 should reject 3rd user")
+	// MaxUsers=2：第 3 个用户本周期不计数（计数器可用但不累加）
+	over := c.OnConnect("t|c", nil)
+	over.Up.Add(99)
+	if c.UserCount() != 2 {
+		t.Fatal("MaxUsers=2 should not track 3rd user this period")
 	}
 
 	for i := 0; i < 5; i++ {
@@ -409,5 +412,96 @@ func TestReportEndpointFailures(t *testing.T) {
 	r := &Reporter{Collector: NewCollector(cfg, nil), Config: cfg}
 	if _, err := r.Report(context.Background()); err == nil {
 		t.Fatal("expected error for refused connection")
+	}
+}
+
+// 名额按本周期活跃用户计算：空闲用户让出名额，等待中的连接在有名额后开始计数，条目总数不超过上限
+func TestCapCountsActiveUsersAndLazyCounters(t *testing.T) {
+	c := NewCollector(testConfig(), uidResolver(map[string]int{"t|a": 1, "t|b": 2, "t|c": 3, "t|d": 4}))
+	a := c.OnConnect("t|a", nil)
+	b := c.OnConnect("t|b", nil)
+	a.Up.Add(1)
+	b.Up.Add(1)
+	// 本周期已满：c 的长连接暂不计数
+	cc := c.OnConnect("t|c", net.ParseIP("9.9.9.9"))
+	cc.Up.Add(100)
+	if rs := c.Snapshot(); len(rs) != 2 {
+		t.Fatalf("want a,b only: %+v", rs)
+	}
+	// 新周期：a 仍活跃，b 空闲（未达回收轮数，仍占条目）；c 的已有连接拿到 b 让出的名额开始计数
+	a.Up.Add(1)
+	cc.Up.Add(5)
+	if n := c.UserCount(); n > 2 {
+		t.Fatalf("entries must stay bounded by MaxUsers, got %d", n)
+	}
+	// 本周期 a、c 活跃，已满：d 不计数
+	d := c.OnConnect("t|d", nil)
+	d.Down.Add(7)
+	rs := c.Snapshot()
+	if len(rs) != 2 || rs[0].UID != 1 || rs[1].UID != 3 || rs[1].Up != 5 {
+		t.Fatalf("c should be counted after slot freed: %+v", rs)
+	}
+	if len(rs[1].IPs) != 1 || rs[1].IPs[0] != "9.9.9.9" {
+		t.Fatalf("lazy entry should record source ip: %+v", rs[1])
+	}
+	// 再下一周期：d 的连接也能拿到名额；被让出名额的 b 的连接继续计数时同样可回来
+	d.Down.Add(3)
+	b.Down.Add(4) // a、c 本周期空闲，b 可以拿回名额
+	rs = c.Snapshot()
+	got := map[int]int64{}
+	for _, r := range rs {
+		got[r.UID] = r.Up + r.Down
+	}
+	if got[4] != 3 || got[2] != 4 {
+		t.Fatalf("d/b should be counted: %+v", rs)
+	}
+	if n := c.UserCount(); n > 2 {
+		t.Fatalf("entries must stay bounded by MaxUsers, got %d", n)
+	}
+}
+
+// 无名额时计数器每个周期最多尝试获取一次条目（热路径不反复加锁）
+func TestLazyCounterRetriesOncePerPeriod(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	b := c.OnConnect("t|b", nil)
+	for i := 0; i < 10; i++ {
+		a.Up.Add(1)
+		b.Up.Add(1)
+	}
+	bc := b.Up.(*counter)
+	if bc.e.Load() != nil || bc.failGen.Load() != c.gen.Load()+1 {
+		t.Fatal("b should be waiting for a slot this period")
+	}
+	rs := c.Snapshot()
+	if len(rs) != 1 || rs[0].UID != 1 || rs[0].Up != 10 {
+		t.Fatalf("%+v", rs)
+	}
+}
+
+func TestInsecureEndpoint(t *testing.T) {
+	cases := map[string]bool{
+		"https://a.example.com/api": false,
+		"HTTPS://a.example.com/api": false,
+		"http://a.example.com/api":  true,
+		"http://10.0.0.2:8080/api":  true,
+		"http://127.0.0.1:8080/api": false,
+		"http://localhost:8080/api": false,
+		"http://[::1]:8080/api":     false,
+		"://bad":                    true,
+	}
+	for in, want := range cases {
+		if got := InsecureEndpoint(in); got != want {
+			t.Errorf("%s: want %v got %v", in, want, got)
+		}
+	}
+}
+
+func TestTimeoutClamped(t *testing.T) {
+	c, _ := Normalize(&conf.AuditConfig{Enable: true, Endpoint: "https://x", Interval: 600, Timeout: 300})
+	if c.Timeout != MaxTimeout*time.Second {
+		t.Fatalf("timeout should be capped at %ds: %v", MaxTimeout, c.Timeout)
 	}
 }

@@ -45,15 +45,18 @@ GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'g
 | `Token` | 以 `Authorization: Bearer <Token>` 发送 | - |
 | `Interval` | 上报周期（秒），最小 10 | `60` |
 | `MaxDestsPerUser` | 每用户每周期上报的目标数（按连接数降序截断） | `50` |
-| `MaxUsers` | 每节点每周期最多跟踪的用户数 | `20000` |
+| `MaxUsers` | 每节点每周期最多跟踪的活跃用户数（空闲用户会让出名额） | `20000` |
 | `MaxIPsPerUser` | 每用户每周期最多记录的来源 IP 数 | `64` |
-| `Timeout` | 上报请求超时（秒），不超过半个周期 | `10` |
+| `Timeout` | 上报请求超时（秒），最大 30 且不超过半个周期；超时只取消本次上报，不会重载节点 | `10` |
 
 说明：
 
 - 上报内容：`node_id`、`node_type`、`ts`、`interval`，以及每个用户本周期的 `up`/`down`（实际字节数，未乘倍率，独立计数，不影响向面板上报的流量）、来源 `ips`、目标 `dests`（`host` 优先使用嗅探到的 TLS SNI / HTTP Host，否则为目标 IP）。
 - 分析端响应 `{"limits":[{"uid":123,"speed_mbps":20,"expire":1765986400}]}` 时，对该用户在本节点设置临时限速，到期自动恢复；`speed_mbps` 为 `0` 表示立即解除；`expire` 为 `0` 时默认限速 24 小时；未出现在列表中的用户不变。临时限速不会放宽面板设置的用户限速。
 - 上报失败（超时、无法连接、非 2xx）只记录日志，本周期数据丢弃，不影响代理。
+- 临时限速按 `expire` 准时到期（到期时刻即恢复，已建立的连接同样生效），不依赖上报周期。
+- 节点启动或重载后会立即上报一次；分析端每次响应都会重新下发本节点所有生效中的限速，因此重载后限速会很快恢复。
+- `Endpoint` 请使用 `https://`：Token 与用户数据（IP、访问目标）会随请求发送。使用 `http://` 时启动会打印警告（`127.0.0.1` / `localhost` 等本机地址除外）。
 - 经中转（如 relay-panel）接入时，需在中转开启 PROXY protocol，并在面板节点配置中开启 `acceptProxyProtocol`，这样上报的才是用户真实 IP。
 
 ## Stars 增长记录
