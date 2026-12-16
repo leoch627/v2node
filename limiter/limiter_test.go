@@ -324,3 +324,28 @@ func TestDeleteLimiterStopsExpireTimers(t *testing.T) {
 		t.Fatalf("retired limiter rescheduled timers: %d", n)
 	}
 }
+
+// 重载退役旧限速器：重载后仍存活的连接持有旧桶，Close 必须解除其临时限速（恢复原有限速），
+// 迟到的下发也不得再给旧桶加上无人解除的限速
+func TestCloseReleasesTemporaryCaps(t *testing.T) {
+	l := newTestLimiter()
+	w1, _ := l.CheckLimit(format.UserTag(testTag, "u1"), "1.2.3.4", true, true)
+	w2, _ := l.CheckLimit(format.UserTag(testTag, "u2"), "1.2.3.5", true, true)
+	_ = l.SetDynamicSpeedLimitByUID(1, 10, time.Now().Add(time.Hour))
+	_ = l.SetDynamicSpeedLimitByUID(2, 10, time.Now().Add(time.Hour))
+	if w1.Rate() != 10*1000000/8 || w2.Rate() != 10*1000000/8 {
+		t.Fatal("expected capped buckets")
+	}
+	DeleteLimiter(testTag)
+	if w1.Get() != nil {
+		t.Fatalf("open connection still throttled after limiter retired: %v", w1.Rate())
+	}
+	// 用户原有的面板限速（100Mbps）保留
+	if w2.Rate() != 100*1000000/8 {
+		t.Fatalf("panel limit not restored on retire: %v", w2.Rate())
+	}
+	_ = l.SetDynamicSpeedLimitByUID(1, 5, time.Now().Add(time.Hour))
+	if w1.Get() != nil {
+		t.Fatal("late cap applied to retired limiter")
+	}
+}

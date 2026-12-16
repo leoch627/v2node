@@ -366,6 +366,8 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 
 	var limit *limiter.Limiter
 	var err error
+	// upLimit 上行限速桶：嗅探之后才包到出站读取端上（见 ThrottleReader）
+	var upLimit *rate.DynamicBucket
 	if user != nil && len(user.Email) > 0 {
 		limit, err = limiter.GetLimiter(sessionInbound.Tag)
 		if err != nil {
@@ -427,9 +429,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
 			Counter: &ts.UpCounter,
 			Extra:   auditUp,
-			// 上行同样消耗用户限速桶（与 getLink 双向限速一致）；w 为 nil 或不限速时不等待
-			Limiter: w,
 		}
+		// 上行同样消耗用户限速桶（与 getLink 双向限速一致）；w 为 nil 或不限速时不等待
+		upLimit = w
 		lm.AddLink(managedWriter, outbound.Reader)
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
@@ -437,8 +439,15 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		}
 	}
 
+	// 上行限速只作用于出站消费的 reader，不放慢嗅探读取（否则分片 ClientHello 可能嗅探超时而丢失域名路由）
+	throttleUplink := func() {
+		if upLimit != nil {
+			outbound.Reader = &ThrottleReader{Reader: outbound.Reader.(buf.TimeoutReader), Limiter: upLimit}
+		}
+	}
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
+		throttleUplink()
 		d.routedDispatch(ctx, outbound, destination)
 	} else {
 		cReader := &cachedReader{
@@ -467,6 +476,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				ob.Target = destination
 			}
 		}
+		throttleUplink()
 		d.routedDispatch(ctx, outbound, destination)
 	}
 

@@ -84,12 +84,20 @@ func (c *Collector) tag() uint64 { return c.period.Load()>>32 + 1 }
 // activeCount 本周期活跃条目数
 func (c *Collector) activeCount() int64 { return int64(uint32(c.period.Load())) }
 
+// testHookMarkActive 仅测试使用：在 markActive 读取条目标记之后、读取周期之前调用
+var testHookMarkActive func()
+
 // markActive 把条目标记为当前周期活跃，并在同一周期内计数一次。
 // 若计数前周期已切换，则在新周期重新标记，保证“已标记”与“已计数”始终属于同一周期。
+// 先读条目标记再读周期：若读到的周期已过时，期间其他写入方装上的更新标记会使 CAS 失败，
+// 不会被旧周期标记覆盖（否则同一条目在新周期被重复计数，挤占其他用户的名额）。
 func (c *Collector) markActive(e *userEntry) {
 	for {
-		g := c.tag()
 		old := e.activeTag.Load()
+		if testHookMarkActive != nil {
+			testHookMarkActive()
+		}
+		g := c.tag()
 		if old == g || old == evictedTag {
 			return
 		}

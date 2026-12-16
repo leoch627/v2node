@@ -12,6 +12,8 @@ import (
 )
 
 var limitLock sync.RWMutex
+
+var errClosed = errors.New("limiter closed")
 var limiter map[string]*Limiter
 
 func Init() {
@@ -97,11 +99,21 @@ func DeleteLimiter(tag string) {
 	}
 }
 
-// Close 停止并清除所有到期定时器，之后不再安排新的定时器，使退役的限速器可被及时回收。
+// Close 退役限速器（节点关闭/重载）：先解除全部临时限速（重载后仍存活的连接持有旧桶，
+// 定时器取消后不会再有人恢复它们），桶恢复为用户原本的限速；再停止并清除所有到期定时器，
+// 之后不再安排新的定时器。仍在生效的临时限速由审计循环在新限速器上首次上报时重新下发，新连接使用新限速器。
 func (l *Limiter) Close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
+	l.UserLimitInfo.Range(func(key, value interface{}) bool {
+		if u := value.(*UserLimitInfo); u.DynamicSpeedLimit != 0 || u.ExpireTime != 0 {
+			u.DynamicSpeedLimit = 0
+			u.ExpireTime = 0
+			l.refreshSpeedBucketLocked(key.(string), u)
+		}
+		return true
+	})
 	for k, t := range l.expireTimers {
 		t.Stop()
 		delete(l.expireTimers, k)
@@ -159,6 +171,10 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 func (l *Limiter) setDynamicSpeedLimit(taguuid string, limit int, expire time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		// 已退役：迟到的下发不得再给旧连接加上无人解除的限速
+		return errClosed
+	}
 	v, ok := l.UserLimitInfo.Load(taguuid)
 	if !ok {
 		return errors.New("not found")

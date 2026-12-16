@@ -588,3 +588,33 @@ func TestLateMarkAfterEvictionIgnored(t *testing.T) {
 		t.Fatalf("%+v", rs)
 	}
 }
+
+// 上行写入方读到旧周期后暂停，期间周期切换、下行写入方在新周期标记并计数：
+// 上行不得用旧周期标记覆盖新标记再重复计数，第二个用户仍能获得名额（MaxUsers=2）
+func TestMarkActiveStaleTagNotOverwrite(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 2
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	ea := a.Up.(*counter).e.Load()
+	testHookMarkActive = func() {
+		testHookMarkActive = nil
+		c.Snapshot()     // 周期切换
+		c.markActive(ea) // 下行在新周期标记并计数
+	}
+	defer func() { testHookMarkActive = nil }()
+	c.markActive(ea) // 上行
+	if n := c.activeCount(); n != 1 {
+		t.Fatalf("entry counted %d times in one period", n)
+	}
+	if ea.activeTag.Load() != c.tag() {
+		t.Fatal("newer tag overwritten by stale one")
+	}
+	b := c.OnConnect("t|b", nil)
+	b.Up.Add(3)
+	a.Up.Add(1)
+	rs := c.Snapshot()
+	if len(rs) != 2 {
+		t.Fatalf("second user must be admitted: %+v", rs)
+	}
+}
