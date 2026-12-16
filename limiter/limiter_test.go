@@ -289,3 +289,38 @@ func TestReleaseThenReapplyWhileConnOpen(t *testing.T) {
 		}
 	}
 }
+
+// 删除（退役）限速器时停止并清除全部到期定时器；正在执行的回调与迟到的下发不得重新安排定时器
+func TestDeleteLimiterStopsExpireTimers(t *testing.T) {
+	l := newTestLimiter()
+	tu1 := format.UserTag(testTag, "u1")
+	_ = l.SetDynamicSpeedLimitByUID(1, 10, time.Now().Add(time.Hour))
+	_ = l.SetDynamicSpeedLimitByUID(2, 10, time.Now().Add(time.Hour))
+	l.mu.Lock()
+	n := len(l.expireTimers)
+	l.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("expected 2 timers, got %d", n)
+	}
+	DeleteLimiter(testTag)
+	if _, err := GetLimiter(testTag); err == nil {
+		t.Fatal("limiter should be removed")
+	}
+	l.mu.Lock()
+	n = len(l.expireTimers)
+	l.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("timers not stopped on delete: %d", n)
+	}
+	// 模拟已触发但略早的回调：不得重新安排
+	v, _ := l.UserLimitInfo.Load(tu1)
+	l.expireUser(tu1, v.(*UserLimitInfo).ExpireTime)
+	// 迟到的下发同样不得安排
+	_ = l.SetDynamicSpeedLimitByUID(1, 5, time.Now().Add(time.Hour))
+	l.mu.Lock()
+	n = len(l.expireTimers)
+	l.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("retired limiter rescheduled timers: %d", n)
+	}
+}

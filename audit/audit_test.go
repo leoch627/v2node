@@ -472,7 +472,7 @@ func TestLazyCounterRetriesOncePerPeriod(t *testing.T) {
 		b.Up.Add(1)
 	}
 	bc := b.Up.(*counter)
-	if bc.e.Load() != nil || bc.failGen.Load() != c.gen.Load()+1 {
+	if bc.e.Load() != nil || bc.failGen.Load() != c.tag() {
 		t.Fatal("b should be waiting for a slot this period")
 	}
 	rs := c.Snapshot()
@@ -503,5 +503,88 @@ func TestTimeoutClamped(t *testing.T) {
 	c, _ := Normalize(&conf.AuditConfig{Enable: true, Endpoint: "https://x", Interval: 600, Timeout: 300})
 	if c.Timeout != MaxTimeout*time.Second {
 		t.Fatalf("timeout should be capped at %ds: %v", MaxTimeout, c.Timeout)
+	}
+}
+
+// 周期切换发生在“标记活跃”与“累加字节”之间（MaxUsers=1）：字节记入新周期的条目必须在新周期仍视为活跃，
+// 新用户不能抢走其名额；计数与标记属于同一周期，名额统计不会错乱。
+func TestActivityFollowsBytesAcrossSnapshot(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	a.Up.Add(1)
+	if rs := c.Snapshot(); len(rs) != 1 || rs[0].Up != 1 {
+		t.Fatalf("%+v", rs)
+	}
+	var mid []UserReport
+	testHookAfterMark = func() {
+		testHookAfterMark = nil
+		mid = c.Snapshot() // a 已在旧周期标记活跃，字节将落入新周期
+	}
+	defer func() { testHookAfterMark = nil }()
+	a.Up.Add(5)
+	if len(mid) != 0 {
+		t.Fatalf("bytes must not be in the old period: %+v", mid)
+	}
+	if c.activeCount() != 1 || c.users["t|a"].activeTag.Load() != c.tag() {
+		t.Fatalf("a must be active in the new period (count=%d)", c.activeCount())
+	}
+	b := c.OnConnect("t|b", nil)
+	b.Up.Add(7)
+	if c.UserCount() != 1 || c.activeCount() != 1 {
+		t.Fatalf("users=%d active=%d", c.UserCount(), c.activeCount())
+	}
+	rs := c.Snapshot()
+	if len(rs) != 1 || rs[0].UID != 1 || rs[0].Up != 5 {
+		t.Fatalf("%+v", rs)
+	}
+}
+
+// 写入方先标记活跃、新用户再申请名额：新用户被拒绝，活跃条目不被回收
+func TestEvictionSkipsEntryMarkedBeforeAdmission(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	c.Snapshot()
+	var b *Conn
+	testHookAfterMark = func() {
+		testHookAfterMark = nil
+		b = c.OnConnect("t|b", nil)
+	}
+	defer func() { testHookAfterMark = nil }()
+	a.Up.Add(4)
+	b.Up.Add(9)
+	if c.UserCount() != 1 || c.activeCount() != 1 {
+		t.Fatalf("users=%d active=%d", c.UserCount(), c.activeCount())
+	}
+	rs := c.Snapshot()
+	if len(rs) != 1 || rs[0].UID != 1 || rs[0].Up != 4 {
+		t.Fatalf("%+v", rs)
+	}
+}
+
+// 回收已选中条目之后，旧写入方的迟到标记不得复活条目或占用活跃计数
+func TestLateMarkAfterEvictionIgnored(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	ea := a.Up.(*counter).e.Load()
+	c.Snapshot()
+	b := c.OnConnect("t|b", nil) // a 本周期空闲，被让出名额
+	if !ea.dead.Load() || ea.activeTag.Load() != evictedTag {
+		t.Fatal("a should be evicted")
+	}
+	c.markActive(ea) // 迟到的标记
+	if c.activeCount() != 1 {
+		t.Fatalf("late mark counted: %d", c.activeCount())
+	}
+	a.Up.Add(3) // a 无名额：本周期不计数
+	b.Up.Add(2)
+	rs := c.Snapshot()
+	if len(rs) != 1 || rs[0].UID != 2 || rs[0].Up != 2 {
+		t.Fatalf("%+v", rs)
 	}
 }

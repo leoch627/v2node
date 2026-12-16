@@ -33,6 +33,8 @@ type Limiter struct {
 	mu sync.Mutex
 	// expireTimers 每个带到期时间的临时限速对应一个定时器，到期即恢复（不依赖上报周期）。由 mu 保护。
 	expireTimers map[string]*time.Timer
+	// closed 限速器已退役（节点关闭/重载）：不再安排新的到期定时器。由 mu 保护。
+	closed bool
 }
 
 type UserLimitInfo struct {
@@ -84,10 +86,26 @@ func GetLimiter(tag string) (info *Limiter, err error) {
 	return info, nil
 }
 
+// DeleteLimiter 移除并关闭限速器（停止其全部到期定时器）。调用方应先停止会下发限速的审计循环。
 func DeleteLimiter(tag string) {
 	limitLock.Lock()
+	l := limiter[tag]
 	delete(limiter, tag)
 	limitLock.Unlock()
+	if l != nil {
+		l.Close()
+	}
+}
+
+// Close 停止并清除所有到期定时器，之后不再安排新的定时器，使退役的限速器可被及时回收。
+func (l *Limiter) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	for k, t := range l.expireTimers {
+		t.Stop()
+		delete(l.expireTimers, k)
+	}
 }
 
 func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel.UserInfo, modified []panel.UserInfo) {
@@ -177,6 +195,10 @@ func isExpired(expire int64, now time.Time) bool {
 
 // scheduleExpireLocked 为临时限速安排到期定时器，到期时立即恢复已建立连接的速率。调用方持有 mu。
 func (l *Limiter) scheduleExpireLocked(taguuid string, expire int64) {
+	if l.closed {
+		// 已退役：正在执行的回调或迟到的下发不得重新安排定时器
+		return
+	}
 	if l.expireTimers == nil {
 		l.expireTimers = make(map[string]*time.Timer)
 	}

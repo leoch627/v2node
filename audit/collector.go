@@ -10,6 +10,9 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 )
 
+// evictedTag 条目已被回收（activeTag 的哨兵值），之后不再标记为活跃
+const evictedTag = ^uint64(0)
+
 type destKey struct {
 	host    string
 	port    uint32
@@ -20,8 +23,9 @@ type userEntry struct {
 	up   atomic.Int64
 	down atomic.Int64
 	dead atomic.Bool
-	// active 本周期是否有活动（新连接、目标或字节），用于按“本周期活跃用户数”计算上限
-	active atomic.Bool
+	// activeTag 最近一次标记活跃时的周期标识（周期序号+1，0 表示从未活跃，evictedTag 表示已回收）。
+	// 与周期标识比较判断“本周期是否活跃”，周期切换无需逐条清零，避免标记与清零竞争。
+	activeTag atomic.Uint64
 	// 以下字段由 Collector.mu 保护
 	ips   map[string]struct{}
 	dests map[destKey]int
@@ -44,8 +48,9 @@ type Collector struct {
 	maxDestTrack int // 周期内每用户跟踪数
 	resolveUID   func(email string) (int, bool)
 
-	activeN atomic.Int64  // 本周期活跃条目数
-	gen     atomic.Uint64 // 周期序号，每次 Snapshot 加一
+	// period 高 32 位为周期序号（每次 Snapshot 加一），低 32 位为本周期活跃条目数。
+	// 二者放在同一原子变量中，计数只会记入标记时所在的周期。
+	period atomic.Uint64
 	// 以下由 mu 保护
 	evictQ []string            // 可让出名额的候选（上周期结束时的条目，最久空闲的在前）
 	carry  map[string]residual // 被让出名额的条目残留的字节，下次 Snapshot 上报
@@ -73,9 +78,48 @@ func NewCollector(cfg Config, resolveUID func(email string) (int, bool)) *Collec
 	}
 }
 
+// tag 当前周期标识（周期序号+1）
+func (c *Collector) tag() uint64 { return c.period.Load()>>32 + 1 }
+
+// activeCount 本周期活跃条目数
+func (c *Collector) activeCount() int64 { return int64(uint32(c.period.Load())) }
+
+// markActive 把条目标记为当前周期活跃，并在同一周期内计数一次。
+// 若计数前周期已切换，则在新周期重新标记，保证“已标记”与“已计数”始终属于同一周期。
 func (c *Collector) markActive(e *userEntry) {
-	if !e.active.Load() && e.active.CompareAndSwap(false, true) {
-		c.activeN.Add(1)
+	for {
+		g := c.tag()
+		old := e.activeTag.Load()
+		if old == g || old == evictedTag {
+			return
+		}
+		if !e.activeTag.CompareAndSwap(old, g) {
+			continue
+		}
+		for {
+			p := c.period.Load()
+			if p>>32+1 != g {
+				break // 周期已切换，回到外层在新周期重新标记
+			}
+			if c.period.CompareAndSwap(p, p+1) {
+				return
+			}
+		}
+	}
+}
+
+// claimIdle 回收前认领条目：仅当它本周期未活跃时，原子地标记为已回收。
+// 与 markActive 的 CAS 互斥，认领成功后写入方不会再把它标记为活跃（也不会计数）。
+func (c *Collector) claimIdle(e *userEntry) bool {
+	g := c.tag()
+	for {
+		old := e.activeTag.Load()
+		if old == g || old == evictedTag {
+			return false
+		}
+		if e.activeTag.CompareAndSwap(old, evictedTag) {
+			return true
+		}
 	}
 }
 
@@ -85,7 +129,7 @@ func (c *Collector) evictIdleLocked() bool {
 		email := c.evictQ[0]
 		c.evictQ = c.evictQ[1:]
 		e, ok := c.users[email]
-		if !ok || e.active.Load() {
+		if !ok || !c.claimIdle(e) {
 			continue
 		}
 		e.dead.Store(true)
@@ -106,7 +150,7 @@ func (c *Collector) entryLocked(email string) *userEntry {
 		c.markActive(e)
 		return e
 	}
-	if c.activeN.Load() >= int64(c.maxUsers) {
+	if c.activeCount() >= int64(c.maxUsers) {
 		return nil
 	}
 	if len(c.users) >= c.maxUsers && !c.evictIdleLocked() {
@@ -163,7 +207,7 @@ func (c *Collector) OnConnect(email string, ip net.IP) *Conn {
 		up.e.Store(e)
 		down.e.Store(e)
 	} else {
-		g := c.gen.Load() + 1
+		g := c.tag()
 		up.failGen.Store(g)
 		down.failGen.Store(g)
 	}
@@ -200,6 +244,9 @@ func (c *Collector) UserCount() int {
 // 无法解析 uid 的用户（已被删除）会被丢弃。
 func (c *Collector) Snapshot() []UserReport {
 	c.mu.Lock()
+	// 先切换周期（活跃计数清零），再取走字节：之后的标记都属于新周期，
+	// 写入方据此判断累加是否跨越了周期边界（见 counter.Add）。
+	c.period.Store((c.period.Load()>>32 + 1) << 32)
 	type item struct {
 		email string
 		up    int64
@@ -218,12 +265,11 @@ func (c *Collector) Snapshot() []UserReport {
 	}
 	cands := make([]cand, 0, len(c.users))
 	for email, e := range c.users {
-		e.active.Store(false)
 		up := e.up.Swap(0)
 		down := e.down.Swap(0)
 		if up == 0 && down == 0 && len(e.ips) == 0 && len(e.dests) == 0 {
 			e.idle++
-			if e.idle >= idleRoundsBeforeEvict {
+			if e.idle >= idleRoundsBeforeEvict && c.claimIdle(e) {
 				e.dead.Store(true)
 				delete(c.users, email)
 				// 标记回收后再取一次残留，与 counter.Add 配合保证字节不丢不重
@@ -247,8 +293,6 @@ func (c *Collector) Snapshot() []UserReport {
 	for _, cd := range cands {
 		c.evictQ = append(c.evictQ, cd.email)
 	}
-	c.activeN.Store(0)
-	c.gen.Add(1)
 	c.totalDests = 0
 	c.mu.Unlock()
 
@@ -351,6 +395,9 @@ type counter struct {
 
 var _ stats.Counter = (*counter)(nil)
 
+// testHookAfterMark 仅测试使用：在 counter.Add 标记活跃之后、累加字节之前调用，用于构造确定的交错顺序
+var testHookAfterMark func()
+
 func (t *counter) pick(e *userEntry) *atomic.Int64 {
 	if t.up {
 		return &e.up
@@ -365,7 +412,7 @@ func (t *counter) current() *userEntry {
 		t.c.markActive(e)
 		return e
 	}
-	g := t.c.gen.Load() + 1
+	g := t.c.tag()
 	if t.failGen.Load() == g {
 		return nil
 	}
@@ -380,13 +427,22 @@ func (t *counter) current() *userEntry {
 
 func (t *counter) Add(delta int64) int64 {
 	for {
+		g := t.c.tag()
 		e := t.current()
 		if e == nil {
 			return 0
 		}
+		if testHookAfterMark != nil {
+			testHookAfterMark()
+		}
 		v := t.pick(e)
 		r := v.Add(delta)
 		if !e.dead.Load() {
+			if t.c.tag() != g {
+				// 标记之后发生了周期切换，字节可能记入了新周期：在新周期重新标记，
+				// 避免条目在新周期有字节却被视为空闲（被让出名额）
+				t.c.markActive(e)
+			}
 			return r
 		}
 		// 条目在累加期间被回收：把残留迁移到新条目（与回收方的二次 Swap 互斥计数）
