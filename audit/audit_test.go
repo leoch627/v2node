@@ -755,3 +755,55 @@ func TestStrandedBytesSurviveSlotTakeover(t *testing.T) {
 		t.Fatalf("bytes lost or duplicated: a=%d b=%d first=%+v second=%+v", aTotal, bTotal, first, second)
 	}
 }
+
+// 回收方已把条目标为回收、还没取走残留时，写入方累加后看到回收标记：
+// 必须等回收方把字节存进 carry，不能抢先取走（名额已满时重新取条目会失败，字节就丢了）。
+func TestEvictedBytesNotStolenBeforeEvictorSwap(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	a.Up.Add(1)
+	var first []UserReport
+	var b *Conn
+	bDone := make(chan struct{})
+	testHookAfterMark = func() {
+		testHookAfterMark = nil
+		first = c.Snapshot() // a 在旧周期已标记，取走 a 之后才累加
+		evicting := make(chan struct{})
+		resume := make(chan struct{})
+		testHookEvicting = func() {
+			testHookEvicting = nil
+			close(evicting)
+			<-resume
+			// 给写入方留出时间走到回收标记检查；修复后它会在 waitDrain 处等 mu
+			time.Sleep(50 * time.Millisecond)
+		}
+		go func() {
+			b = c.OnConnect("t|b", nil) // a 本周期空闲，名额让给 b
+			close(bDone)
+		}()
+		<-evicting
+		close(resume)
+	}
+	defer func() { testHookAfterMark, testHookEvicting = nil, nil }()
+	a.Up.Add(5)
+	<-bDone
+	if b == nil {
+		t.Fatal("b did not get the slot")
+	}
+	b.Up.Add(7)
+	second := c.Snapshot()
+	var aTotal, bTotal int64
+	for _, r := range append(first, second...) {
+		switch r.UID {
+		case 1:
+			aTotal += r.Up
+		case 2:
+			bTotal += r.Up
+		}
+	}
+	if aTotal != 6 || bTotal != 7 {
+		t.Fatalf("bytes lost or duplicated: a=%d b=%d first=%+v second=%+v", aTotal, bTotal, first, second)
+	}
+}
