@@ -147,6 +147,9 @@ func (c *Collector) evictIdleLocked() bool {
 			continue
 		}
 		e.dead.Store(true)
+		if testHookEvicting != nil {
+			testHookEvicting()
+		}
 		delete(c.users, email)
 		// 标记回收后再取一次残留，与 counter.Add 配合保证字节不丢不重
 		if ru, rd := e.up.Swap(0), e.down.Swap(0); ru != 0 || rd != 0 {
@@ -422,6 +425,9 @@ var testHookAfterDrainWait func()
 // testHookAfterMark 仅测试使用：在 counter.Add 标记活跃之后、累加字节之前调用，用于构造确定的交错顺序
 var testHookAfterMark func()
 
+// testHookEvicting 仅测试使用：evictIdleLocked 标记条目回收之后、取走残留之前调用（此时持有 mu）
+var testHookEvicting func()
+
 func (t *counter) pick(e *userEntry) *atomic.Int64 {
 	if t.up {
 		return &e.up
@@ -482,7 +488,9 @@ func (t *counter) Add(delta int64) int64 {
 			}
 			return r
 		}
-		// 条目在累加期间被回收：把残留迁移到新条目（与回收方的二次 Swap 互斥计数）
+		// 条目在累加期间被回收：先等回收方（持有 mu）把已有字节存进 carry，再迁移之后写入的残留。
+		// 不等的话可能抢在回收方的二次 Swap 之前把字节取走，名额已被占满时重新取条目失败，字节就丢了。
+		t.c.waitDrain()
 		if delta = v.Swap(0); delta == 0 {
 			return r
 		}
