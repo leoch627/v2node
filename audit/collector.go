@@ -26,6 +26,9 @@ type userEntry struct {
 	// activeTag 最近一次标记活跃时的周期标识（周期序号+1，0 表示从未活跃，evictedTag 表示已回收）。
 	// 与周期标识比较判断“本周期是否活跃”，周期切换无需逐条清零，避免标记与清零竞争。
 	activeTag atomic.Uint64
+	// drainTag 该条目最近一次被 Snapshot 取走字节时的周期标识（在取走之前写入，创建时为创建时的周期）。
+	// drainTag 小于当前周期标识，说明周期已切换、但 Snapshot 还没处理到这个条目。
+	drainTag atomic.Uint64
 	// 以下字段由 Collector.mu 保护
 	ips   map[string]struct{}
 	dests map[destKey]int
@@ -83,6 +86,9 @@ func (c *Collector) tag() uint64 { return c.period.Load()>>32 + 1 }
 
 // activeCount 本周期活跃条目数
 func (c *Collector) activeCount() int64 { return int64(uint32(c.period.Load())) }
+
+// testHookSnapshotAdvanced 仅测试使用：Snapshot 切换周期之后、取走各条目字节之前调用（持有 mu）
+var testHookSnapshotAdvanced func()
 
 // testHookMarkActive 仅测试使用：在 markActive 读取条目标记之后、读取周期之前调用
 var testHookMarkActive func()
@@ -168,6 +174,7 @@ func (c *Collector) entryLocked(email string) *userEntry {
 		ips:   make(map[string]struct{}, 2),
 		dests: make(map[destKey]int, 8),
 	}
+	e.drainTag.Store(c.tag())
 	c.users[email] = e
 	c.markActive(e)
 	return e
@@ -255,6 +262,10 @@ func (c *Collector) Snapshot() []UserReport {
 	// 先切换周期（活跃计数清零），再取走字节：之后的标记都属于新周期，
 	// 写入方据此判断累加是否跨越了周期边界（见 counter.Add）。
 	c.period.Store((c.period.Load()>>32 + 1) << 32)
+	g := c.tag()
+	if testHookSnapshotAdvanced != nil {
+		testHookSnapshotAdvanced()
+	}
 	type item struct {
 		email string
 		up    int64
@@ -273,6 +284,8 @@ func (c *Collector) Snapshot() []UserReport {
 	}
 	cands := make([]cand, 0, len(c.users))
 	for email, e := range c.users {
+		// 先登记“已开始取走”，再取字节：写入方据此判断自己的字节是否会进入即将关闭的报告（见 counter.Add）
+		e.drainTag.Store(g)
 		up := e.up.Swap(0)
 		down := e.down.Swap(0)
 		if up == 0 && down == 0 && len(e.ips) == 0 && len(e.dests) == 0 {
@@ -436,6 +449,11 @@ func (t *counter) current() *userEntry {
 func (t *counter) Add(delta int64) int64 {
 	for {
 		g := t.c.tag()
+		if e := t.e.Load(); e != nil && e.drainTag.Load() < g {
+			// 周期刚切换、Snapshot 还没取走这个条目：等它取完再记，
+			// 否则字节会进入即将关闭的报告，而活跃标记却记在新周期（白占新周期名额）
+			t.c.waitDrain()
+		}
 		e := t.current()
 		if e == nil {
 			return 0
@@ -445,19 +463,25 @@ func (t *counter) Add(delta int64) int64 {
 		}
 		v := t.pick(e)
 		r := v.Add(delta)
-		if !e.dead.Load() {
-			if t.c.tag() != g {
-				// 标记之后发生了周期切换，字节可能记入了新周期：在新周期重新标记，
-				// 避免条目在新周期有字节却被视为空闲（被让出名额）
-				t.c.markActive(e)
-			}
+		if !e.dead.Load() && t.c.tag() == g {
+			// 周期没变：之后的取走一定在这次累加之后，字节和活跃标记同属周期 g
 			return r
 		}
-		// 条目在累加期间被回收：把残留迁移到新条目（与回收方的二次 Swap 互斥计数）
+		// 累加期间周期切换或条目被回收。等进行中的 Snapshot 取完后再取一次残留：
+		//   - 取走发生在累加之后：字节已进入周期 g 的报告（与标记一致），残留里没有这次的字节，不在新周期标记；
+		//   - 取走发生在累加之前：字节留在条目里，取出后按新周期重新累加并标记。
+		// 回收方的二次 Swap 与这里互斥计数，字节不丢不重。
+		t.c.waitDrain()
 		if delta = v.Swap(0); delta == 0 {
 			return r
 		}
 	}
+}
+
+// waitDrain 等待进行中的 Snapshot（持有 mu 取走字节）结束。只在周期边界附近调用。
+func (c *Collector) waitDrain() {
+	c.mu.Lock()
+	c.mu.Unlock() //nolint:staticcheck // 仅用于等待
 }
 
 func (t *counter) Value() int64 {

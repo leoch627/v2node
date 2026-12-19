@@ -618,3 +618,101 @@ func TestMarkActiveStaleTagNotOverwrite(t *testing.T) {
 		t.Fatalf("second user must be admitted: %+v", rs)
 	}
 }
+
+// 周期切换之后、Snapshot 取走该条目之前写入的字节进入即将关闭的报告：
+// 这些字节不得在新周期占名额，否则 MaxUsers=1 时新用户会被拒绝（评审指出的问题）。
+func TestBytesDrainedIntoClosingReportDoNotReserveNewSlot(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	ea := a.Up.(*counter).e.Load()
+	a.Up.Add(1)
+
+	var closing []UserReport
+	done := make(chan struct{})
+	old := c.tag()
+	testHookAfterMark = func() {
+		testHookAfterMark = nil
+		testHookSnapshotAdvanced = func() {
+			testHookSnapshotAdvanced = nil
+			// 已切换周期、尚未取走 a：等写入方把字节累加进来
+			for ea.up.Load() <= 1 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		go func() {
+			closing = c.Snapshot()
+			close(done)
+		}()
+		for c.tag() == old {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	defer func() { testHookAfterMark, testHookSnapshotAdvanced = nil, nil }()
+	a.Up.Add(5) // 读到旧周期，累加落在周期切换与取走之间
+	<-done
+
+	if len(closing) != 1 || closing[0].UID != 1 || closing[0].Up != 6 {
+		t.Fatalf("closing report should hold all of a's bytes: %+v", closing)
+	}
+	if n := c.activeCount(); n != 0 {
+		t.Fatalf("a has nothing left in the new period but holds %d slot(s)", n)
+	}
+	b := c.OnConnect("t|b", nil)
+	b.Up.Add(7)
+	rs := c.Snapshot()
+	if len(rs) != 1 || rs[0].UID != 2 || rs[0].Up != 7 {
+		t.Fatalf("b must get the free slot: %+v", rs)
+	}
+}
+
+// 写入方读到新周期时 Snapshot 还没取走该条目：写入方等取走完成后再累加，
+// 字节和活跃标记都属于新周期，不会把新周期标记配上已进入旧报告的字节。
+func TestWriterInNewPeriodWaitsForDrain(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1}))
+	a := c.OnConnect("t|a", nil)
+	ea := a.Up.(*counter).e.Load()
+	a.Up.Add(1)
+
+	advanced := make(chan struct{})
+	release := make(chan struct{})
+	testHookSnapshotAdvanced = func() {
+		testHookSnapshotAdvanced = nil
+		close(advanced)
+		<-release
+	}
+	defer func() { testHookSnapshotAdvanced = nil }()
+	var closing []UserReport
+	snapDone := make(chan struct{})
+	go func() {
+		closing = c.Snapshot()
+		close(snapDone)
+	}()
+	<-advanced
+	addDone := make(chan struct{})
+	go func() {
+		a.Up.Add(5)
+		close(addDone)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if v := ea.up.Load(); v != 1 {
+		t.Fatalf("writer must wait for the drain, entry holds %d", v)
+	}
+	close(release)
+	<-snapDone
+	<-addDone
+
+	if len(closing) != 1 || closing[0].Up != 1 {
+		t.Fatalf("closing report: %+v", closing)
+	}
+	if c.activeCount() != 1 || ea.activeTag.Load() != c.tag() {
+		t.Fatalf("a must be active in the new period (count=%d)", c.activeCount())
+	}
+	rs := c.Snapshot()
+	if len(rs) != 1 || rs[0].Up != 5 {
+		t.Fatalf("new period report: %+v", rs)
+	}
+}
