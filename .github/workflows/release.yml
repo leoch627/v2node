@@ -41,7 +41,9 @@ jobs:
       - name: Smoke test amd64 binary
         run: |
           if [ "$(uname -m)" = x86_64 ]; then
-            d="$(mktemp -d)" && unzip -oq dist/v2node-linux-64.zip -d "$d"
+            d="$(mktemp -d)"
+            trap 'rm -rf -- "$d"' EXIT
+            unzip -oq dist/v2node-linux-64.zip -d "$d"
             "$d/v2node" version | tee /dev/stderr | grep -q "${GITHUB_SHA::7}"
           fi
 

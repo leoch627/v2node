@@ -367,10 +367,20 @@ T1=$(date +%s%N)
 info "已启动 v2node，切换用时 $(( (T1 - T0) / 1000000 )) ms"
 
 ############ 健康检查 ############
-# 等新进程打印就绪标记（所有节点从面板拉到配置并启动），进程退出或超时都算失败
-info "等待节点启动（最多 ${READY_TIMEOUT} 秒）…"
+# 等新进程打印就绪标记（所有节点从面板拉到配置并启动），进程退出或超时都算失败。
+# 不带就绪标记的旧版本（如 v0.4.2）只能看进程是否稳定运行 15 秒。
 healthy=0
 SINCE="@$((T0 / 1000000000))"
+if ! grep -aq 'v2node: all nodes started' "$BIN_DIR/v2node"; then
+    warn "这个版本不会报告就绪状态，只检查进程能否稳定运行 15 秒"
+    healthy=1
+    for _ in $(seq 1 15); do sleep 1; systemctl is-active --quiet v2node || { healthy=0; break; }; done
+    restarts="$(systemctl show -p NRestarts --value v2node 2>/dev/null || true)"
+    [[ "${restarts:-0}" =~ ^[0-9]+$ && "${restarts:-0}" -gt 0 ]] && healthy=0
+    READY_TIMEOUT=0
+else
+    info "等待节点启动（最多 ${READY_TIMEOUT} 秒）…"
+fi
 for _ in $(seq 1 "$READY_TIMEOUT"); do
     sleep 1
     systemctl is-active --quiet v2node || break
@@ -385,13 +395,13 @@ if [[ $healthy -eq 1 ]]; then
 fi
 
 if [[ $healthy -eq 0 ]]; then
-    echo -e "${red}v2node 没有在 ${READY_TIMEOUT} 秒内正常启动，最近日志:${plain}"
+    echo -e "${red}v2node 没有正常启动，最近日志:${plain}"
     journalctl -u v2node -n 40 --no-pager 2>/dev/null || true
     if [[ $AUTO_ROLLBACK -eq 1 ]]; then do_rollback "$BK"; die "部署失败，已自动回滚"; fi
     die "部署失败（--no-rollback，未回滚；手动回滚: deploy.sh rollback）"
 fi
 
-info "所有节点已启动"
+info "v2node 已正常启动"
 errs="$(journalctl -u v2node --since "$SINCE" --no-pager 2>/dev/null | grep -iE 'error|fail|panic' | tail -5)"
 [[ -n "$errs" ]] && warn "v2node 在跑，但日志里有报错（面板参数或节点配置可能不对）:\n$errs"
 
