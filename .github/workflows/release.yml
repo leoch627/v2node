@@ -1,8 +1,8 @@
 name: Build and Release
 
 # fork 版：GitHub 托管 runner 被账单锁定，全部跑在自建 runner 上。
-# - PR / 推 main：测试 + 构建 linux amd64/arm64（不发版）
-# - 推 v* 标签：测试 + 构建 + 发布 GitHub Release（script/deploy.sh 下载的就是这里的产物）
+# - PR / 推 main：测试 + 构建 linux amd64/arm64（只读权限，不发版）
+# - 推 v* 标签：另一个 job 重新构建并发布 GitHub Release（script/deploy.sh 下载的就是这里的产物）
 
 on:
   workflow_dispatch:
@@ -16,16 +16,15 @@ on:
 permissions:
   contents: read
 
+env:
+  GOEXPERIMENT: jsonv2
+
 jobs:
   build:
     runs-on: self-hosted
     # 自建 runner：fork 来的 PR 不在本机跑
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 30
-    permissions:
-      contents: write
-    env:
-      GOEXPERIMENT: jsonv2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -35,29 +34,34 @@ jobs:
           cache: false
       - name: Test
         run: go test ./...
-      - name: Deploy script syntax
+      - name: Script syntax
         run: bash -n script/deploy.sh && bash -n script/v2node.sh && bash -n script/build-release.sh
-      - name: Version
-        run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="$GITHUB_REF_NAME"; else v="${GITHUB_SHA::7}"; fi
-          echo "VERSION=$v" >> "$GITHUB_ENV"
       - name: Build linux amd64/arm64
-        run: ./script/build-release.sh "$VERSION" dist
+        run: ./script/build-release.sh "${GITHUB_SHA::7}" dist
       - name: Smoke test amd64 binary
         run: |
           if [ "$(uname -m)" = x86_64 ]; then
-            mkdir -p /tmp/v2node-smoke && unzip -oq dist/v2node-linux-64.zip -d /tmp/v2node-smoke
-            /tmp/v2node-smoke/v2node version | tee /dev/stderr | grep -q "$VERSION"
+            d="$(mktemp -d)" && unzip -oq dist/v2node-linux-64.zip -d "$d"
+            "$d/v2node" version | tee /dev/stderr | grep -q "${GITHUB_SHA::7}"
           fi
+
+  release:
+    runs-on: self-hosted
+    needs: build
+    if: github.ref_type == 'tag'
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build linux amd64/arm64
+        run: ./script/build-release.sh "$GITHUB_REF_NAME" dist
       - name: Publish release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           make_latest: true
-      # 账单锁下 Actions 产物存储配额为 0，上传失败不影响发版
-      - uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: v2node-linux
-          path: dist/*

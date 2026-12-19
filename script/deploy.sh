@@ -34,8 +34,9 @@ usage() {
 用法: deploy.sh [install|upgrade|rollback] [选项]
 
 动作（默认 install）:
-  install            安装或切换到 fork 版 v2node；给了面板参数就写新配置，没给就沿用/导入现有配置
-  upgrade            只升级二进制，保留 /etc/v2node/config.json 不变（等价于不带面板参数的 install）
+  install            安装或切换到 fork 版 v2node；给了面板参数就写新配置，没给就沿用/导入现有配置。
+                     本机在跑的 V2bX / XrayR 会被停用（端口让给 v2node）
+  upgrade            只升级二进制，保留 /etc/v2node/config.json 不变，不碰 V2bX / XrayR
   rollback           恢复最近一次备份（旧二进制、配置、unit），重新启用当时在跑的旧后端
 
 面板参数（三个要一起给）:
@@ -45,14 +46,16 @@ usage() {
 
 Audit（防滥用上报）:
   --audit-token T    开启 Audit 并写入上报 Token
-  --audit-endpoint U 上报地址（默认 https://analyze.starrails.de/api/ingest/node）
+  --audit-endpoint U 上报地址（不给时沿用现有配置里的，没有则用 https://analyze.starrails.de/api/ingest/node）
   --no-audit         从配置里去掉 Audit 块
 
 其他:
   --version TAG      安装指定 Release 版本（默认最新）
-  --gh-proxy PREFIX  GitHub 下载加速前缀，如 https://ghfast.top/
+  --gh-proxy PREFIX  GitHub 下载加速前缀，如 https://ghfast.top/（校验文件仍直连 GitHub 获取）
+  --trust-proxy      直连 GitHub 拿不到校验文件时，允许从加速前缀获取（加速站可同时篡改包和校验值）
   --no-rollback      启动失败时不自动回滚（排查用）
-  --dry-run          只下载校验并打印将写入的配置（密钥打码），不改动机器
+  --dry-run          只下载校验并打印将写入的配置（密钥打码），不改动机器（rollback 不支持）
+  --ready-timeout S  等待所有节点启动完成的秒数（默认 90）
   -h, --help         显示帮助
 
 没给面板参数且本机还没有 /etc/v2node/config.json 时，会自动从 /etc/V2bX/config.json
@@ -63,7 +66,7 @@ EOF
 ACTION="install"
 API_HOST=""; API_KEY=""; NODE_IDS=""
 AUDIT_TOKEN=""; AUDIT_ENDPOINT=""; NO_AUDIT=0
-VERSION=""; GH_PROXY=""; AUTO_ROLLBACK=1; DRY_RUN=0
+VERSION=""; GH_PROXY=""; TRUST_PROXY=0; AUTO_ROLLBACK=1; DRY_RUN=0; READY_TIMEOUT=90
 
 need_arg() { [[ $# -ge 2 && -n "$2" ]] || die "参数 $1 需要一个值"; }
 while [[ $# -gt 0 ]]; do
@@ -77,6 +80,8 @@ while [[ $# -gt 0 ]]; do
         --no-audit)       NO_AUDIT=1; shift ;;
         --version)        need_arg "$@"; VERSION="$2"; shift 2 ;;
         --gh-proxy)       need_arg "$@"; GH_PROXY="$2"; [[ "$GH_PROXY" == */ ]] || GH_PROXY="$GH_PROXY/"; shift 2 ;;
+        --trust-proxy)    TRUST_PROXY=1; shift ;;
+        --ready-timeout)  need_arg "$@"; READY_TIMEOUT="$2"; [[ "$2" =~ ^[0-9]+$ ]] || die "--ready-timeout 要是秒数"; shift 2 ;;
         --no-rollback)    AUTO_ROLLBACK=0; shift ;;
         --dry-run)        DRY_RUN=1; shift ;;
         -h|--help)        usage; exit 0 ;;
@@ -90,7 +95,7 @@ if [[ -n "$API_HOST$API_KEY$NODE_IDS" ]]; then
     [[ "$ACTION" == upgrade ]] && die "upgrade 不改配置；要换面板参数请用 install"
 fi
 [[ -n "$AUDIT_TOKEN" && $NO_AUDIT -eq 1 ]] && die "--audit-token 和 --no-audit 不能同时用"
-AUDIT_ENDPOINT="${AUDIT_ENDPOINT:-$DEFAULT_AUDIT_ENDPOINT}"
+[[ "$ACTION" == rollback && $DRY_RUN -eq 1 ]] && die "rollback 不支持 --dry-run；备份内容见 $BACKUP_ROOT/latest/state"
 
 [[ $EUID -eq 0 ]] || die "请用 root 运行"
 command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die "只支持 systemd 系统"
@@ -167,13 +172,23 @@ DL="${GH_PROXY}https://github.com/${REPO}/releases/download/${VERSION}"
 info "下载 ${REPO} ${VERSION} (${ASSET})"
 curl -fL --retry 3 --connect-timeout 15 -# -o "$TMP/$ASSET" "$DL/$ASSET" || die "下载失败: $DL/$ASSET"
 
-expected=""
-if curl -fsSL --retry 2 -o "$TMP/SHA256SUMS" "$DL/SHA256SUMS" 2>/dev/null; then
-    expected="$(awk -v f="$ASSET" '$2==f || $2=="*"f {print $1}' "$TMP/SHA256SUMS")"
-elif curl -fsSL --retry 2 -o "$TMP/dgst" "$DL/$ASSET.dgst" 2>/dev/null; then
-    expected="$(grep -iE '^SHA(2-)?256' "$TMP/dgst" | head -1 | awk '{print $NF}')"
+# 校验文件直连 GitHub 获取，加速前缀只用来下载大文件，防止加速站同时篡改包和校验值
+fetch_sum() {
+    local base="$1"
+    if curl -fsSL --retry 2 --connect-timeout 15 -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
+        awk -v f="$ASSET" '$2==f || $2=="*"f {print $1}' "$TMP/SHA256SUMS"
+    elif curl -fsSL --retry 2 --connect-timeout 15 -o "$TMP/dgst" "$base/$ASSET.dgst" 2>/dev/null; then
+        grep -iE '^SHA(2-)?256' "$TMP/dgst" | head -1 | awk '{print $NF}'
+    fi
+}
+DIRECT="https://github.com/${REPO}/releases/download/${VERSION}"
+expected="$(fetch_sum "$DIRECT")"
+if [[ -z "$expected" && -n "$GH_PROXY" ]]; then
+    [[ $TRUST_PROXY -eq 1 ]] || die "直连 GitHub 拿不到校验文件。确认加速站可信的话加 --trust-proxy 重试"
+    warn "校验文件改从加速前缀获取（--trust-proxy）"
+    expected="$(fetch_sum "$DL")"
 fi
-[[ -n "$expected" ]] || die "Release 里没有校验文件（SHA256SUMS / .dgst），拒绝安装"
+[[ -n "$expected" ]] || die "拿不到 Release 校验文件（SHA256SUMS / .dgst），拒绝安装"
 actual="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
 [[ "$expected" == "$actual" ]] || die "SHA256 校验失败: 期望 $expected，实际 $actual"
 info "SHA256 校验通过"
@@ -245,6 +260,9 @@ else
 fi
 
 if [[ -n "$AUDIT_TOKEN" ]]; then
+    # 换 Token 时不改已有的上报地址，除非显式给了 --audit-endpoint
+    [[ -n "$AUDIT_ENDPOINT" ]] || AUDIT_ENDPOINT="$(jq -r '.Audit.Endpoint // empty' "$NEW_CONF")"
+    AUDIT_ENDPOINT="${AUDIT_ENDPOINT:-$DEFAULT_AUDIT_ENDPOINT}"
     jq --arg e "$AUDIT_ENDPOINT" --arg t "$AUDIT_TOKEN" \
         '.Audit = ((.Audit // {Interval: 60, MaxDestsPerUser: 50}) + {Enable: true, Endpoint: $e, Token: $t})' \
         "$NEW_CONF" > "$NEW_CONF.tmp" && mv "$NEW_CONF.tmp" "$NEW_CONF"
@@ -259,7 +277,9 @@ jq '(.Nodes[]?.ApiKey) |= "***" | if .Audit.Token then .Audit.Token = "***" else
 
 if jq -e '.Audit.Enable == true' "$NEW_CONF" >/dev/null; then
     ep="$(jq -r '.Audit.Endpoint' "$NEW_CONF")"; tk="$(jq -r '.Audit.Token' "$NEW_CONF")"
-    code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' -X POST -H "Authorization: Bearer $tk" \
+    # Token 走文件传给 curl，不出现在进程参数里
+    ( umask 077; printf 'Authorization: Bearer %s\n' "$tk" > "$TMP/auth.hdr" )
+    code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' -X POST -H @"$TMP/auth.hdr" \
         -H 'Content-Type: application/json' -d '{"node_id":0,"users":[]}' "$ep" || true)"
     case "$code" in
         401|403) warn "Audit Token 被拒绝（HTTP $code），节点照常运行但不会上报，请检查 Token" ;;
@@ -274,20 +294,22 @@ if [[ $DRY_RUN -eq 1 ]]; then info "--dry-run：到此为止，未改动机器";
 ############ 备份 ############
 TS="$(date +%Y%m%d-%H%M%S)"
 BK="$BACKUP_ROOT/$TS"
-mkdir -p "$BK"
+mkdir -p "$BK" || die "无法创建备份目录 $BK，未改动任何东西"
 HAD_BIN=0; HAD_CONF=0; HAD_UNIT=0
-[[ -d "$BIN_DIR" ]]  && tar -czf "$BK/bin.tgz" -C / "${BIN_DIR#/}" && HAD_BIN=1
-[[ -d "$CONF_DIR" ]] && tar -czf "$BK/conf.tgz" -C / "${CONF_DIR#/}" && HAD_CONF=1
-[[ -f "$UNIT_FILE" ]] && cp "$UNIT_FILE" "$BK/v2node.service" && HAD_UNIT=1
+bkfail() { rm -rf "$BK"; die "备份失败（$1），未改动任何东西。检查 /root 所在磁盘空间后重试"; }
+if [[ -d "$BIN_DIR" ]];  then tar -czf "$BK/bin.tgz" -C / "${BIN_DIR#/}" || bkfail bin.tgz; HAD_BIN=1; fi
+if [[ -d "$CONF_DIR" ]]; then tar -czf "$BK/conf.tgz" -C / "${CONF_DIR#/}" || bkfail conf.tgz; HAD_CONF=1; fi
+if [[ -f "$UNIT_FILE" ]]; then cp "$UNIT_FILE" "$BK/v2node.service" || bkfail v2node.service; HAD_UNIT=1; fi
 ENABLED_OLD=""; ACTIVE_OLD=""
-for s in "${OLD_SERVICES[@]}"; do
+# upgrade 只动 v2node；install 才接管本机的 V2bX / XrayR
+[[ "$ACTION" == upgrade ]] || for s in "${OLD_SERVICES[@]}"; do
     systemctl is-enabled --quiet "$s" 2>/dev/null && ENABLED_OLD+="$s "
     systemctl is-active --quiet "$s" 2>/dev/null && ACTIVE_OLD+="$s "
 done
 V2NODE_ENABLED=0; V2NODE_ACTIVE=0
 systemctl is-enabled --quiet v2node 2>/dev/null && V2NODE_ENABLED=1
 systemctl is-active --quiet v2node 2>/dev/null && V2NODE_ACTIVE=1
-cat > "$BK/state" <<EOF
+cat > "$BK/state.tmp" <<EOF || bkfail state
 HAD_BIN=$HAD_BIN
 HAD_CONF=$HAD_CONF
 HAD_UNIT=$HAD_UNIT
@@ -296,7 +318,8 @@ V2NODE_ACTIVE=$V2NODE_ACTIVE
 ENABLED_OLD="$ENABLED_OLD"
 ACTIVE_OLD="$ACTIVE_OLD"
 EOF
-ln -sfn "$BK" "$BACKUP_ROOT/latest"
+mv -f "$BK/state.tmp" "$BK/state" || bkfail state
+ln -sfn "$BK" "$BACKUP_ROOT/latest" || bkfail latest
 info "已备份到 $BK"
 
 ############ 安装（旧服务仍在跑） ############
@@ -344,22 +367,32 @@ T1=$(date +%s%N)
 info "已启动 v2node，切换用时 $(( (T1 - T0) / 1000000 )) ms"
 
 ############ 健康检查 ############
-healthy=1
-for _ in $(seq 1 8); do
+# 等新进程打印就绪标记（所有节点从面板拉到配置并启动），进程退出或超时都算失败
+info "等待节点启动（最多 ${READY_TIMEOUT} 秒）…"
+healthy=0
+SINCE="@$((T0 / 1000000000))"
+for _ in $(seq 1 "$READY_TIMEOUT"); do
     sleep 1
-    if ! systemctl is-active --quiet v2node; then healthy=0; break; fi
+    systemctl is-active --quiet v2node || break
+    if grep -q 'v2node: all nodes started' < <(journalctl -u v2node --since "$SINCE" -o cat --no-pager 2>/dev/null); then
+        healthy=1; break
+    fi
 done
-restarts="$(systemctl show -p NRestarts --value v2node 2>/dev/null || echo 0)"
-[[ "${restarts:-0}" -gt 0 ]] && healthy=0
+if [[ $healthy -eq 1 ]]; then
+    # 就绪后再观察 3 秒，确认没有立即崩溃
+    sleep 3
+    systemctl is-active --quiet v2node || healthy=0
+fi
 
 if [[ $healthy -eq 0 ]]; then
-    echo -e "${red}v2node 启动后没有保持运行，最近日志:${plain}"
+    echo -e "${red}v2node 没有在 ${READY_TIMEOUT} 秒内正常启动，最近日志:${plain}"
     journalctl -u v2node -n 40 --no-pager 2>/dev/null || true
     if [[ $AUTO_ROLLBACK -eq 1 ]]; then do_rollback "$BK"; die "部署失败，已自动回滚"; fi
     die "部署失败（--no-rollback，未回滚；手动回滚: deploy.sh rollback）"
 fi
 
-errs="$(journalctl -u v2node --since "@$((T0 / 1000000000))" --no-pager 2>/dev/null | grep -iE 'error|fail|panic' | tail -5)"
+info "所有节点已启动"
+errs="$(journalctl -u v2node --since "$SINCE" --no-pager 2>/dev/null | grep -iE 'error|fail|panic' | tail -5)"
 [[ -n "$errs" ]] && warn "v2node 在跑，但日志里有报错（面板参数或节点配置可能不对）:\n$errs"
 
 for s in $ENABLED_OLD; do systemctl disable "$s" >/dev/null 2>&1 && info "已停用旧后端 $s（未删除，可回滚）"; done
