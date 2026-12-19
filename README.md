@@ -6,7 +6,30 @@ A v2board backend base on moddified xray-core.
 
 ## 软件安装
 
-### 一键安装
+### 一键部署（本 fork，带 Audit）
+
+下载本仓库 Release 的 linux amd64/arm64 产物（SHA256 校验），写 systemd 服务并启动。
+从 V2bX / XrayR / 上游 v2node 切换时旧后端只停用不删除，断流约 1~3 秒，启动失败自动回滚。
+
+```bash
+# 部署：多个节点 ID 用逗号分隔；不给面板参数时沿用 /etc/v2node/config.json，或从 V2bX/XrayR 配置导入
+bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) \
+  --api-host https://panel.example.com --api-key 通讯密钥 --node-id 12,13 --audit-token 上报Token
+
+# 一键升级：保留配置，只换二进制到最新 Release 并重启（已装好的机器也可以直接 `v2node update`）
+bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade
+
+# 回滚到最近一次部署/升级之前
+bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) rollback
+```
+
+其他参数：`--version vX`（指定版本）、`--audit-endpoint URL`、`--no-audit`、`--gh-proxy https://加速前缀/`、
+`--dry-run`（只校验并打印配置）、`--no-rollback`。完整说明见 `deploy.sh --help`。备份在 `/root/v2node-backup/`。
+
+发版：推 `v*` 标签，自建 runner 上的 `Build and Release` 会用 `script/build-release.sh` 构建并发布。
+也可以本地 `script/build-release.sh v0.4.2-audit.1 dist` 后手动上传 `dist/*`。
+
+### 上游一键安装（无 Audit）
 
 ```
 wget -N https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh && bash install.sh
