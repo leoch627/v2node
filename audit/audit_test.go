@@ -716,3 +716,42 @@ func TestWriterInNewPeriodWaitsForDrain(t *testing.T) {
 		t.Fatalf("new period report: %+v", rs)
 	}
 }
+
+// 写入方在 Snapshot 取走之后才累加（字节留在条目里），等取完之后、重新标记之前新用户抢走最后一个名额：
+// 字节必须随回收存入 carry，在下一份报告里出现且只出现一次（评审指出的丢字节问题）。
+func TestStrandedBytesSurviveSlotTakeover(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxUsers = 1
+	c := NewCollector(cfg, uidResolver(map[string]int{"t|a": 1, "t|b": 2}))
+	a := c.OnConnect("t|a", nil)
+	a.Up.Add(1)
+	var first []UserReport
+	var b *Conn
+	testHookAfterMark = func() {
+		testHookAfterMark = nil
+		first = c.Snapshot() // 取走 a 之后 a 才累加
+	}
+	testHookAfterDrainWait = func() {
+		testHookAfterDrainWait = nil
+		b = c.OnConnect("t|b", nil) // a 尚未在新周期标记，名额被 b 拿走
+	}
+	defer func() { testHookAfterMark, testHookAfterDrainWait = nil, nil }()
+	a.Up.Add(5)
+	if b == nil {
+		t.Fatal("hook not reached")
+	}
+	b.Up.Add(7)
+	second := c.Snapshot()
+	var aTotal, bTotal int64
+	for _, r := range append(first, second...) {
+		switch r.UID {
+		case 1:
+			aTotal += r.Up
+		case 2:
+			bTotal += r.Up
+		}
+	}
+	if aTotal != 6 || bTotal != 7 {
+		t.Fatalf("bytes lost or duplicated: a=%d b=%d first=%+v second=%+v", aTotal, bTotal, first, second)
+	}
+}

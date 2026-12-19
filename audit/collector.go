@@ -416,6 +416,9 @@ type counter struct {
 
 var _ stats.Counter = (*counter)(nil)
 
+// testHookAfterDrainWait 仅测试使用：counter.Add 在周期切换后等完 Snapshot、检查残留之前调用
+var testHookAfterDrainWait func()
+
 // testHookAfterMark 仅测试使用：在 counter.Add 标记活跃之后、累加字节之前调用，用于构造确定的交错顺序
 var testHookAfterMark func()
 
@@ -463,15 +466,23 @@ func (t *counter) Add(delta int64) int64 {
 		}
 		v := t.pick(e)
 		r := v.Add(delta)
-		if !e.dead.Load() && t.c.tag() == g {
-			// 周期没变：之后的取走一定在这次累加之后，字节和活跃标记同属周期 g
+		if !e.dead.Load() {
+			if t.c.tag() != g {
+				// 累加期间周期切换。等进行中的 Snapshot 取完后看条目里是否还有字节：
+				//   - 没有：这次的字节已进入周期 g 的报告（与标记一致），不在新周期占名额；
+				//   - 有：字节留在条目里属于新周期，在新周期标记，避免条目有字节却被当作空闲让出名额。
+				// 字节始终留在条目里，不先取出：即使这期间条目被回收，回收方的二次 Swap 也会把它们存进 carry，字节不丢。
+				t.c.waitDrain()
+				if testHookAfterDrainWait != nil {
+					testHookAfterDrainWait()
+				}
+				if v.Load() != 0 {
+					t.c.markActive(e)
+				}
+			}
 			return r
 		}
-		// 累加期间周期切换或条目被回收。等进行中的 Snapshot 取完后再取一次残留：
-		//   - 取走发生在累加之后：字节已进入周期 g 的报告（与标记一致），残留里没有这次的字节，不在新周期标记；
-		//   - 取走发生在累加之前：字节留在条目里，取出后按新周期重新累加并标记。
-		// 回收方的二次 Swap 与这里互斥计数，字节不丢不重。
-		t.c.waitDrain()
+		// 条目在累加期间被回收：把残留迁移到新条目（与回收方的二次 Swap 互斥计数）
 		if delta = v.Swap(0); delta == 0 {
 			return r
 		}
