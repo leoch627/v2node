@@ -807,3 +807,65 @@ func TestEvictedBytesNotStolenBeforeEvictorSwap(t *testing.T) {
 		t.Fatalf("bytes lost or duplicated: a=%d b=%d first=%+v second=%+v", aTotal, bTotal, first, second)
 	}
 }
+
+func TestResolvePanelOverridesLocal(t *testing.T) {
+	defer Init(nil)
+
+	// 面板没下发、本地关闭：关闭
+	Init(nil)
+	if _, ok, _ := Resolve(nil); ok {
+		t.Fatal("no config should be disabled")
+	}
+
+	// 面板下发、本地无配置：按面板开启
+	cfg, ok, src := Resolve(&conf.AuditConfig{Enable: true, Endpoint: "https://p/ingest", Token: "pt", Interval: 30, MaxDestsPerUser: 20})
+	if !ok || src != SourcePanel || cfg.Endpoint != "https://p/ingest" || cfg.Token != "pt" || cfg.Interval != 30*time.Second || cfg.MaxDestsPerUser != 20 {
+		t.Fatalf("panel config not applied: %+v ok=%v src=%s", cfg, ok, src)
+	}
+	if cfg.Timeout != DefaultTimeout*time.Second || cfg.MaxUsers != DefaultMaxUsers {
+		t.Fatalf("defaults not filled: %+v", cfg)
+	}
+	// 面板 enable=true 但缺地址：关闭
+	if _, ok, _ := Resolve(&conf.AuditConfig{Enable: true}); ok {
+		t.Fatal("panel config without endpoint should be disabled")
+	}
+
+	// 本地开启
+	Init(&conf.AuditConfig{Enable: true, Endpoint: "https://l/ingest", Token: "lt", Timeout: 5, MaxUsers: 100})
+	cfg, ok, src = Resolve(nil)
+	if !ok || src != SourceLocal || cfg.Token != "lt" {
+		t.Fatalf("local config not used: %+v", cfg)
+	}
+	// 面板覆盖同名字段，其余沿用本地
+	cfg, ok, src = Resolve(&conf.AuditConfig{Enable: true, Token: "pt"})
+	if !ok || src != SourcePanel || cfg.Token != "pt" || cfg.Endpoint != "https://l/ingest" || cfg.Timeout != 5*time.Second || cfg.MaxUsers != 100 {
+		t.Fatalf("merge wrong: %+v", cfg)
+	}
+	// 面板强制关闭
+	if _, ok, _ := Resolve(&conf.AuditConfig{Enable: false}); ok {
+		t.Fatal("panel enable=false should force off")
+	}
+}
+
+func TestRegisterWithEnablesWithoutLocal(t *testing.T) {
+	Init(nil)
+	defer Init(nil)
+	if Enabled() {
+		t.Fatal("should start disabled")
+	}
+	cfg, _, _ := Resolve(&conf.AuditConfig{Enable: true, Endpoint: "https://p"})
+	c := RegisterWith("a", cfg, nil)
+	RegisterWith("b", cfg, nil)
+	if !Enabled() || Get("a") != c || Get("b") == nil {
+		t.Fatal("panel-registered collectors should be active")
+	}
+	Unregister("a")
+	if !Enabled() || Get("a") != nil {
+		t.Fatal("unregister a only")
+	}
+	Unregister("b")
+	Unregister("b") // 重复注销不影响计数
+	if Enabled() {
+		t.Fatal("should be disabled after all unregistered")
+	}
+}
