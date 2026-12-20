@@ -3,7 +3,9 @@
 #
 # 部署（新机器，或从 V2bX / XrayR / 上游 v2node 切换）：
 #   bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) \
-#     --api-host https://面板地址 --api-key 通讯密钥 --node-id 1,2 --audit-token 上报Token
+#     --api-host https://面板地址 --api-key 通讯密钥 --node-id 1,2
+#   （面板 扩展设置 → v2node 部署与审计 开启 Audit 后，上报地址和 Token 由面板随节点配置下发，不用 --audit-token；
+#    面板「v2node 一键部署」页面和节点编辑框会直接生成这条命令）
 # 升级（保留现有配置，只换二进制到最新 Release 并重启）：
 #   bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade
 # 回滚到上一次部署前的状态（恢复旧二进制/配置并重新启用旧后端）：
@@ -45,7 +47,8 @@ usage() {
   --node-id ID[,ID]  节点 ID，多个用逗号分隔（同一面板、同一密钥）
 
 Audit（防滥用上报）:
-  --audit-token T    开启 Audit 并写入上报 Token
+  推荐在面板 扩展设置 → v2node 部署与审计 里统一开启，由面板下发（覆盖本地 Audit 块），下面的参数可以不用。
+  --audit-token T    在本地配置里开启 Audit 并写入上报 Token（面板没下发时才生效）
   --audit-endpoint U 上报地址（不给时沿用现有配置里的，没有则用 https://analyze.starrails.de/api/ingest/node）
   --no-audit         从配置里去掉 Audit 块
 

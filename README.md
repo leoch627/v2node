@@ -14,7 +14,7 @@ A v2board backend base on moddified xray-core.
 ```bash
 # 部署：多个节点 ID 用逗号分隔；不给面板参数时沿用 /etc/v2node/config.json，或从 V2bX/XrayR 配置导入
 bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) \
-  --api-host https://panel.example.com --api-key 通讯密钥 --node-id 12,13 --audit-token 上报Token
+  --api-host https://panel.example.com --api-key 通讯密钥 --node-id 12,13
 
 # 一键升级：保留配置，只换二进制到最新 Release 并重启（已装好的机器也可以直接 `v2node update`）
 bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade
@@ -23,7 +23,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/
 bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) rollback
 ```
 
-其他参数：`--version vX`（指定版本）、`--audit-endpoint URL`、`--no-audit`、`--gh-proxy https://加速前缀/`、
+面板（leoch627/v2board）的节点编辑框「一键安装指令」和「扩展功能 → v2node 一键部署」页面会直接生成这条命令。
+Audit 在面板 扩展设置 → v2node 部署与审计 里开启后随节点配置下发，命令里不用带 `--audit-token`。
+
+其他参数：`--version vX`、`--audit-token T`（本地开启 Audit，面板没下发时才生效）（指定版本）、`--audit-endpoint URL`、`--no-audit`、`--gh-proxy https://加速前缀/`、
 `--dry-run`（只校验并打印配置）、`--no-rollback`。完整说明见 `deploy.sh --help`。备份在 `/root/v2node-backup/`。
 
 发版：推 `v*` 标签，自建 runner 上的 `Build and Release` 会用 `script/build-release.sh` 构建并发布。
@@ -41,6 +44,21 @@ GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'g
 ```
 
 ## 审计上报（可选）
+
+### 由面板下发（推荐）
+
+面板 扩展设置 → v2node 部署与审计 里把「Audit 上报」设为开启并填好地址和 Token，面板会在 `/api/v2/server/config`
+里带上 `audit` 块，节点拉到新配置后自动重载生效：
+
+```json
+"audit": {"enable": true, "endpoint": "https://analyzer.example.com/api/ingest/node", "token": "共享密钥", "interval": 60, "max_dests_per_user": 50}
+```
+
+- 面板下发了 `audit`：以面板为准，面板给的字段覆盖本地 `Audit` 块的同名字段，没给的（`Timeout`、`MaxUsers` 等）沿用本地或默认值；
+  `"enable": false`（面板选「强制关闭」）会关闭该节点的上报，即使本地开启。
+- 面板没下发：沿用下面的本地配置，与旧版本行为一致。旧版本 v2node 会忽略面板的 `audit` 字段。
+
+### 本地配置
 
 在配置文件顶层加入 `Audit` 块后，每个节点会按周期把用户的流量、来源 IP、访问目标上报给分析端（如 v2board-analyzer），
 并按返回结果对用户下发临时限速。不配置或 `Enable` 为 `false` 时该功能完全关闭，行为与原来一致。

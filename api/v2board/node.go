@@ -60,6 +60,20 @@ type CommonNode struct {
 	Obfs                    string `json:"obfs"`
 	ObfsPassword            string `json:"obfs_password"`
 	Ignore_Client_Bandwidth bool   `json:"ignore_client_bandwidth"`
+	// 面板下发的审计上报配置（可选）。nil 表示面板没下发，沿用本地配置
+	Audit *AuditSettings `json:"audit,omitempty"`
+}
+
+// AuditSettings 面板随节点配置下发的审计上报配置
+type AuditSettings struct {
+	Enable          bool   `json:"enable"`
+	Endpoint        string `json:"endpoint"`
+	Token           string `json:"token"`
+	Interval        int    `json:"interval"`
+	MaxDestsPerUser int    `json:"max_dests_per_user"`
+	MaxUsers        int    `json:"max_users"`
+	MaxIPsPerUser   int    `json:"max_ips_per_user"`
+	Timeout         int    `json:"timeout"`
 }
 
 type Route struct {

@@ -7,6 +7,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/wyx2685/v2node/audit"
+	"github.com/wyx2685/v2node/conf"
 )
 
 var auditHTTPClient = &http.Client{}
@@ -26,11 +27,31 @@ func newAuditLoop() *auditLoop {
 
 // startAuditTask 启用审计时为本节点注册采集器并启动定时上报；未启用时什么都不做。
 func (c *Controller) startAuditTask() {
-	col := audit.Register(c.tag, c.limiter.GetUID)
-	if col == nil {
+	var fromPanel *conf.AuditConfig
+	if c.info != nil && c.info.Common != nil && c.info.Common.Audit != nil {
+		a := c.info.Common.Audit
+		fromPanel = &conf.AuditConfig{
+			Enable:          a.Enable,
+			Endpoint:        a.Endpoint,
+			Token:           a.Token,
+			Interval:        a.Interval,
+			MaxDestsPerUser: a.MaxDestsPerUser,
+			MaxUsers:        a.MaxUsers,
+			MaxIPsPerUser:   a.MaxIPsPerUser,
+			Timeout:         a.Timeout,
+		}
+	}
+	cfg, ok, source := audit.Resolve(fromPanel)
+	if !ok {
+		if fromPanel != nil {
+			log.WithField("tag", c.tag).Info("Audit disabled by panel")
+		}
 		return
 	}
-	cfg := audit.CurrentConfig()
+	if source == audit.SourcePanel && audit.InsecureEndpoint(cfg.Endpoint) {
+		log.WithField("tag", c.tag).Warn("Audit endpoint from panel is not https: the token and user data are sent in plaintext")
+	}
+	col := audit.RegisterWith(c.tag, cfg, c.limiter.GetUID)
 	c.auditReporter = &audit.Reporter{
 		Collector: col,
 		NodeID:    c.info.Id,
@@ -41,7 +62,7 @@ func (c *Controller) startAuditTask() {
 	}
 	loop := newAuditLoop()
 	c.auditLoop = loop
-	log.WithField("tag", c.tag).Info("Start audit report")
+	log.WithFields(log.Fields{"tag": c.tag, "source": source}).Info("Start audit report")
 	go c.runAuditLoop(loop, c.auditReporter, cfg.Interval, audit.FirstReportDelay)
 }
 

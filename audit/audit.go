@@ -1,6 +1,7 @@
 // Package audit 采集每个节点、每个用户的审计数据（独立字节计数、来源 IP、目标地址），
 // 定期上报给分析端，并按返回的 limits 下发临时限速。
 //
+// 配置可来自本地 config.json 的 Audit 块，也可由面板随节点配置下发（面板优先，见 Resolve）。
 // 未配置或未启用 Audit 时，Get 始终返回 nil，调用方不做任何额外处理，行为与原来一致。
 package audit
 
@@ -48,9 +49,12 @@ type Config struct {
 }
 
 var (
-	enabled    atomic.Bool
+	enabled    atomic.Bool // 本地配置开启，或至少有一个节点按面板下发的配置开启
+	localOn    atomic.Bool // 本地配置（config.json 的 Audit 块）是否开启
+	registered atomic.Int64
 	cfgMu      sync.RWMutex
 	current    Config
+	localRaw   *conf.AuditConfig
 	collectors sync.Map // tag -> *Collector
 )
 
@@ -95,22 +99,92 @@ func Normalize(c *conf.AuditConfig) (Config, bool) {
 	return out, true
 }
 
-// Init 根据配置开启或关闭审计功能。启动和重载配置时调用。
+// Init 根据本地配置（config.json 的 Audit 块）开启或关闭审计功能。启动和重载配置时调用，
+// 此时所有节点都已关闭，旧的采集器一并清空；节点启动时再按 Resolve 的结果逐个注册。
 func Init(c *conf.AuditConfig) {
 	cfg, ok := Normalize(c)
 	cfgMu.Lock()
 	current = cfg
+	if c != nil {
+		cp := *c
+		localRaw = &cp
+	} else {
+		localRaw = nil
+	}
 	cfgMu.Unlock()
-	enabled.Store(ok)
+	localOn.Store(ok)
 	if ok && InsecureEndpoint(cfg.Endpoint) {
 		log.Warnf("Audit endpoint %s is not https: the token and user data are sent in plaintext; use https unless the analyzer is on localhost", redactURL(cfg.Endpoint))
 	}
-	if !ok {
-		collectors.Range(func(k, _ any) bool {
-			collectors.Delete(k)
-			return true
-		})
+	collectors.Range(func(k, _ any) bool {
+		collectors.Delete(k)
+		return true
+	})
+	registered.Store(0)
+	refreshEnabled()
+}
+
+func refreshEnabled() {
+	enabled.Store(localOn.Load() || registered.Load() > 0)
+}
+
+// Source 配置来源
+const (
+	SourceNone  = ""
+	SourceLocal = "local"
+	SourcePanel = "panel"
+)
+
+// Resolve 计算某个节点实际使用的审计配置。
+//
+//   - 面板下发了 audit 块：以面板为准。面板 enable=false 表示强制关闭（即使本地开启）；
+//     enable=true 时面板给出的字段覆盖本地同名字段，面板没给的（如 Timeout、MaxUsers）沿用本地值或默认值。
+//   - 面板没下发：沿用本地配置（与旧版本行为一致）。
+func Resolve(fromPanel *conf.AuditConfig) (Config, bool, string) {
+	cfgMu.RLock()
+	local := localRaw
+	cur := current
+	cfgMu.RUnlock()
+	if fromPanel == nil {
+		if localOn.Load() {
+			return cur, true, SourceLocal
+		}
+		return Config{}, false, SourceNone
 	}
+	if !fromPanel.Enable {
+		return Config{}, false, SourceNone
+	}
+	merged := conf.AuditConfig{}
+	if local != nil {
+		merged = *local
+	}
+	merged.Enable = true
+	if fromPanel.Endpoint != "" {
+		merged.Endpoint = fromPanel.Endpoint
+	}
+	if fromPanel.Token != "" {
+		merged.Token = fromPanel.Token
+	}
+	if fromPanel.Interval > 0 {
+		merged.Interval = fromPanel.Interval
+	}
+	if fromPanel.MaxDestsPerUser > 0 {
+		merged.MaxDestsPerUser = fromPanel.MaxDestsPerUser
+	}
+	if fromPanel.MaxUsers > 0 {
+		merged.MaxUsers = fromPanel.MaxUsers
+	}
+	if fromPanel.MaxIPsPerUser > 0 {
+		merged.MaxIPsPerUser = fromPanel.MaxIPsPerUser
+	}
+	if fromPanel.Timeout > 0 {
+		merged.Timeout = fromPanel.Timeout
+	}
+	cfg, ok := Normalize(&merged)
+	if !ok {
+		return Config{}, false, SourceNone
+	}
+	return cfg, true, SourcePanel
 }
 
 // Enabled 审计功能是否开启
@@ -125,19 +199,30 @@ func CurrentConfig() Config {
 	return current
 }
 
-// Register 为节点 tag 创建采集器。功能关闭时返回 nil。
+// Register 按本地配置为节点 tag 创建采集器。本地配置关闭时返回 nil。
 func Register(tag string, resolveUID func(email string) (int, bool)) *Collector {
-	if !enabled.Load() {
+	if !localOn.Load() {
 		return nil
 	}
-	c := NewCollector(CurrentConfig(), resolveUID)
-	collectors.Store(tag, c)
+	return RegisterWith(tag, CurrentConfig(), resolveUID)
+}
+
+// RegisterWith 用指定配置（通常来自 Resolve）为节点 tag 创建采集器。
+func RegisterWith(tag string, cfg Config, resolveUID func(email string) (int, bool)) *Collector {
+	c := NewCollector(cfg, resolveUID)
+	if _, loaded := collectors.Swap(tag, c); !loaded {
+		registered.Add(1)
+	}
+	refreshEnabled()
 	return c
 }
 
 // Unregister 移除节点采集器
 func Unregister(tag string) {
-	collectors.Delete(tag)
+	if _, loaded := collectors.LoadAndDelete(tag); loaded {
+		registered.Add(-1)
+	}
+	refreshEnabled()
 }
 
 // Get 返回 tag 对应的采集器；功能关闭或未注册时返回 nil（热路径，开销极小）。
