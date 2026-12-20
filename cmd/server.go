@@ -107,6 +107,8 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 	log.Info("Nodes started")
+	// 就绪标记：不受日志级别/输出文件影响，script/deploy.sh 据此判断启动成功
+	fmt.Fprintln(os.Stderr, "v2node: all nodes started")
 	if watch {
 		// On file change, just signal reload; do not run reload concurrently here
 		err = c.Watch(config, func() {
