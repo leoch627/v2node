@@ -34,7 +34,7 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	c.startAuditTask()
 	if node.Security == panel.Tls {
 		switch c.info.Common.CertInfo.CertMode {
-		case "none", "", "file", "self":
+		case "none", "", "file", "self", "remote":
 		default:
 			c.renewCertPeriodic = &task.Task{
 				Name:     "renewCertTask",

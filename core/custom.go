@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/router"
@@ -147,7 +148,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 					continue
 				}
 				outbound := &coreConf.OutboundDetourConfig{}
-				err := json.Unmarshal([]byte(*route.ActionValue), outbound)
+				err := json.Unmarshal(flattenLegacyOutbound(*route.ActionValue), outbound)
 				if err != nil {
 					continue
 				}
@@ -166,6 +167,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 				}
 				custom_outbound, err := outbound.Build()
 				if err != nil {
+					log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound")
 					continue
 				}
 				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
@@ -174,7 +176,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 					continue
 				}
 				outbound := &coreConf.OutboundDetourConfig{}
-				err := json.Unmarshal([]byte(*route.ActionValue), outbound)
+				err := json.Unmarshal(flattenLegacyOutbound(*route.ActionValue), outbound)
 				if err != nil {
 					continue
 				}
@@ -193,6 +195,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 				}
 				custom_outbound, err := outbound.Build()
 				if err != nil {
+					log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound")
 					continue
 				}
 				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
@@ -201,7 +204,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 					continue
 				}
 				outbound := &coreConf.OutboundDetourConfig{}
-				err := json.Unmarshal([]byte(*route.ActionValue), outbound)
+				err := json.Unmarshal(flattenLegacyOutbound(*route.ActionValue), outbound)
 				if err != nil {
 					continue
 				}
@@ -220,6 +223,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 				}
 				custom_outbound, err := outbound.Build()
 				if err != nil {
+					log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound")
 					continue
 				}
 				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
