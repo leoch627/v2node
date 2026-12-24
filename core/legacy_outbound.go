@@ -15,9 +15,16 @@ func flattenLegacyOutbound(raw string) []byte {
 	if json.Unmarshal(outbound["settings"], &settings) != nil {
 		return []byte(raw)
 	}
+	// 旧内核在写了扁平 address 时忽略嵌套字段，这里保持一致
+	address, hasAddress := settings["address"]
+	isFlat := hasAddress && string(address) != "null"
 	for _, key := range []string{"vnext", "servers"} {
 		nested, ok := settings[key]
 		if !ok {
+			continue
+		}
+		if isFlat {
+			delete(settings, key)
 			continue
 		}
 		var servers []map[string]json.RawMessage

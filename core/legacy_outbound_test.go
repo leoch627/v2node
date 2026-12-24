@@ -38,3 +38,14 @@ func TestCustomOutboundFormats(t *testing.T) {
 		}
 	}
 }
+
+// 扁平字段和残留的旧嵌套字段并存时，以扁平字段为准
+func TestFlattenLegacyOutboundKeepsFlatFields(t *testing.T) {
+	const want = `{"protocol":"socks","settings":{"address":"new.example","port":1},"tag":"x"}`
+	for _, legacy := range []string{`[]`, `[{"address":"old.example","port":2,"users":[{"user":"u","pass":"p"}]}]`} {
+		raw := `{"tag":"x","protocol":"socks","settings":{"address":"new.example","port":1,"servers":` + legacy + `}}`
+		if got := string(flattenLegacyOutbound(raw)); got != want {
+			t.Errorf("servers=%s: got %s", legacy, got)
+		}
+	}
+}

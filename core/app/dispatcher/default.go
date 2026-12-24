@@ -297,10 +297,15 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	if err != nil {
 		return nil, err
 	}
+	ctx, release := d.bindUser(ctx)
 	if !sniffingRequest.Enabled {
-		go d.routedDispatch(ctx, outbound, destination)
+		go func() {
+			defer release()
+			d.routedDispatch(ctx, outbound, destination)
+		}()
 	} else {
 		go func() {
+			defer release()
 			cReader := &cachedReader{
 				reader: outbound.Reader.(*pipe.Reader),
 			}
@@ -431,6 +436,8 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			outbound.Reader = &ThrottleReader{Reader: outbound.Reader.(buf.TimeoutReader), Limiter: upLimit}
 		}
 	}
+	ctx, release := d.bindUser(ctx)
+	defer release()
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		throttleUplink()
