@@ -1,11 +1,13 @@
 package dispatcher
 
 import (
+	"context"
 	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/anytls"
 	"github.com/xtls/xray-core/proxy/tuic"
 )
@@ -29,6 +31,8 @@ type LinkManager struct {
 	links  map[*ManagedWriter]buf.Reader
 	mu     sync.RWMutex
 	closed bool
+	ctx    context.Context // 用户被删除时取消
+	cancel context.CancelFunc
 }
 
 // TUIC and AnyTLS do not attach an account cancellation context to streams.
@@ -46,6 +50,7 @@ func (d *DefaultDispatcher) RegisterUser(user *protocol.MemoryUser) {
 		return
 	}
 	manager := &LinkManager{user: user}
+	manager.ctx, manager.cancel = context.WithCancel(context.Background())
 	if old, ok := d.linkManagers.Swap(user.Email, manager); ok {
 		old.(*LinkManager).CloseAll()
 	}
@@ -79,6 +84,27 @@ func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writ
 	return managed, true
 }
 
+// bindUser 让 ctx 在用户被删除时一起取消，使出站立即结束、上下行都断开。
+// 只关链路不够：AnyTLS 的链路只登记了上行，TUIC 的读写端没有实现 Close。
+// 出站处理结束后必须调用返回的 release。
+func (d *DefaultDispatcher) bindUser(ctx context.Context) (context.Context, func()) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.User == nil || len(inbound.User.Email) == 0 || !needsLinkTracking(inbound.User) {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	value, ok := d.linkManagers.Load(inbound.User.Email)
+	if !ok || value.(*LinkManager).user != inbound.User {
+		cancel() // 登记链路之后用户已被删除或替换
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(value.(*LinkManager).ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -98,6 +124,7 @@ func (m *LinkManager) CloseAll() {
 	links := m.links
 	m.links = nil
 	m.mu.Unlock()
+	m.cancel()
 
 	for w, r := range links {
 		common.Close(w.writer)
