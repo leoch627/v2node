@@ -257,7 +257,38 @@ EOF
         fi
 }
 
+# 国内 IP 下载 GitHub 文件自动走 gh-proxy.com；GH_PROXY 可指定其他前缀，none = 不用加速
+detect_gh_proxy() {
+    case "${GH_PROXY:-}" in
+        none|off|direct) GH_PROXY="" ;;
+        "")
+            local c
+            c=$(curl -fsS --connect-timeout 4 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p')
+            [[ -n "$c" ]] || c=$(curl -fsS --connect-timeout 4 --max-time 6 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]')
+            if [[ "$c" == "CN" ]]; then
+                GH_PROXY="https://gh-proxy.com/"
+                echo -e "${green}检测到国内 IP，GitHub 下载自动走 ${GH_PROXY}${plain}"
+            fi ;;
+        *) GH_PROXY="${GH_PROXY%/}/" ;;
+    esac
+}
+
+# 经过加速站的包，用 api.github.com 给出的 SHA256 摘要核对（摘要不经过加速站）
+verify_mirrored() {
+    [[ -n "$GH_PROXY" ]] || return 0
+    local want got
+    want=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://api.github.com/repos/wyx2685/v2node/releases/tags/${last_version}" | tr ',' '\n' \
+        | awk -v n="\"v2node-linux-${arch}.zip\"" '/"name":/ { hit = index($0, n) > 0 } hit && /"digest":/ { if (match($0, /sha256:[0-9a-f]+/)) print substr($0, RSTART + 7, RLENGTH - 7); exit }')
+    got=$(sha256sum /usr/local/v2node/v2node-linux.zip | awk '{print $1}')
+    if [[ -z "$want" || "$want" != "$got" ]]; then
+        rm -f /usr/local/v2node/v2node-linux.zip
+        echo -e "${red}经加速站下载的包无法通过 GitHub 摘要校验，已停止安装（期望 ${want:-未获取到}，实际 ${got}）${plain}"
+        exit 1
+    fi
+}
+
 install_v2node() {
+    detect_gh_proxy
     local version_param="$1"
     if [[ -e /usr/local/v2node/ ]]; then
         rm -rf /usr/local/v2node/
@@ -273,7 +304,7 @@ install_v2node() {
             exit 1
         fi
         echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="${GH_PROXY}https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
@@ -281,7 +312,7 @@ install_v2node() {
         fi
     else
         last_version="v${version_param#v}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="${GH_PROXY}https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
@@ -289,6 +320,7 @@ install_v2node() {
         fi
     fi
 
+    verify_mirrored
     unzip v2node-linux.zip
     rm v2node-linux.zip -f
     chmod +x v2node
@@ -375,7 +407,7 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh
+    curl -o /usr/bin/v2node -Ls ${GH_PROXY}https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh
     chmod +x /usr/bin/v2node
 
     cd $cur_dir

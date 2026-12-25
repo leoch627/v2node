@@ -12,16 +12,24 @@ A v2board backend base on moddified xray-core.
 从 V2bX / XrayR / 上游 v2node 切换时旧后端只停用不删除，断流约 1~3 秒，启动失败自动回滚。
 
 ```bash
+# 检测本机 IP：国内自动走 gh-proxy.com，国外直连（先执行这行，后面的命令共用 $P）
+P=; curl -fsS -m 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q '^loc=CN' && P=https://gh-proxy.com/
+
 # 部署：多个节点 ID 用逗号分隔；不给面板参数时沿用 /etc/v2node/config.json，或从 V2bX/XrayR 配置导入
-bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) \
+bash <(curl -fsSL ${P}https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) \
   --api-host https://panel.example.com --api-key 通讯密钥 --node-id 12,13
 
 # 一键升级：保留配置，只换二进制到最新 Release 并重启（已装好的机器也可以直接 `v2node update`）
-bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade
+bash <(curl -fsSL ${P}https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade
 
 # 回滚到最近一次部署/升级之前
-bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) rollback
+bash <(curl -fsSL ${P}https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) rollback
 ```
+
+脚本自己也会检测：国内 IP 自动用 gh-proxy.com 下载程序包，SHA256 校验值只从 GitHub 或 api.github.com 获取，不经过加速站。
+`--gh-proxy https://其他前缀/` 可换加速站，`--gh-proxy none` 关闭加速。
+
+面板生成的命令默认由面板直接提供脚本和程序包（`--pkg-base`），节点不用连 GitHub；面板拿不到时才改用 GitHub。
 
 面板（leoch627/v2board）的节点编辑框「一键安装指令」和「扩展功能 → v2node 一键部署」页面会直接生成这条命令。
 Audit 在面板 扩展设置 → v2node 部署与审计 里开启后随节点配置下发，命令里不用带 `--audit-token`。
