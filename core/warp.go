@@ -296,7 +296,7 @@ func (w *warpOutbound) setReady(ready bool) {
 		return
 	}
 	if ready {
-		log.Info("WARP: 已连接，回国流量走 WARP")
+		log.Warn("WARP: 已连接，回国流量走 WARP") // 用 Warn：节点日志级别多为 warning，否则只看得到断开、看不到恢复
 	} else if w.block {
 		log.Warn("WARP: 已断开，回国流量暂时拦截")
 	} else {
