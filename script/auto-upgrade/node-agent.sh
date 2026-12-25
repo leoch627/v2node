@@ -11,6 +11,16 @@ cur_version() { /usr/local/v2node/v2node version 2>/dev/null | awk '$1=="v2node"
 # 只数 TCP：UDP 列表里混有出站临时端口，数量会变
 listen_ports() { ss -Hlntp 2>/dev/null | grep '"v2node"' | awk '{print $4}' | sort -u | wc -l; }
 
+# 下载 deploy.sh 到 $2：raw 连不上（如国内机器）时走 api.github.com。
+# 这里不走第三方加速站：脚本会以 root 无人值守执行，加速站改了内容没人能发现
+fetch_deploy() {
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$2" \
+        "https://raw.githubusercontent.com/$REPO/$1/script/deploy.sh" 2>/dev/null ||
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$2" -H 'Accept: application/vnd.github.raw+json' \
+        "https://api.github.com/repos/$REPO/contents/script/deploy.sh?ref=$1"
+}
+SAVED=/usr/local/lib/v2node-deploy.sh # 最近一次升级用的脚本，回滚时不依赖网络
+
 case "${action:-}" in
 status)
     echo "version=$(cur_version) active=$(systemctl is-active v2node) ports=$(listen_ports) now=$(date +%s)"
@@ -18,8 +28,8 @@ status)
 upgrade)
     [[ "$arg" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-audit\.[0-9]+$ ]] || { echo "bad version" >&2; exit 2; }
     tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
-    curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp" \
-        "https://raw.githubusercontent.com/$REPO/$arg/script/deploy.sh" || { echo "下载 deploy.sh 失败" >&2; exit 1; }
+    fetch_deploy "$arg" "$tmp" || { echo "下载 deploy.sh 失败" >&2; exit 1; }
+    install -m 700 "$tmp" "$SAVED"
     # 输出含节点 ID 和面板地址，只留在本机
     ( umask 077; bash "$tmp" upgrade --version "$arg" >/var/log/v2node-upgrade.log 2>&1 )
     rc=$?
@@ -37,10 +47,8 @@ check)
     echo "version=$(cur_version) active=active ports=$(listen_ports)"
     ;;
 rollback)
-    tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
-    curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp" \
-        "https://raw.githubusercontent.com/$REPO/main/script/deploy.sh" || { echo "下载 deploy.sh 失败" >&2; exit 1; }
-    bash "$tmp" rollback >>/var/log/v2node-upgrade.log 2>&1 || { echo "回滚失败" >&2; exit 1; }
+    if [[ ! -f "$SAVED" ]]; then fetch_deploy main "$SAVED" || { rm -f "$SAVED"; echo "下载 deploy.sh 失败" >&2; exit 1; }; fi
+    bash "$SAVED" rollback >>/var/log/v2node-upgrade.log 2>&1 || { echo "回滚失败" >&2; exit 1; }
     systemctl is-active --quiet v2node || { echo "回滚后服务没在运行"; exit 1; }
     echo "version=$(cur_version)"
     ;;
