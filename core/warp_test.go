@@ -295,6 +295,8 @@ func TestWarpLifecycle(t *testing.T) {
 	defer stop()
 	waitReady(t, w, true, 30*time.Second)
 
+	// WireGuard 服务端会丢弃 50ms 内的第二次握手（handshake flood），刚握手就重载会偶发超时
+	time.Sleep(200 * time.Millisecond)
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}

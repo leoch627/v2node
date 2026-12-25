@@ -155,6 +155,7 @@ type warpOutbound struct {
 	tunnel outbound.Handler
 	closed bool
 	cancel context.CancelFunc
+	done   chan struct{} // run 退出后关闭
 }
 
 func newWarpOutbound(server *core.Instance, c *conf.WarpConfig, defaultOut map[string]string) *warpOutbound {
@@ -174,6 +175,7 @@ func (w *warpOutbound) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	w.mu.Lock()
 	w.cancel = cancel
+	w.done = make(chan struct{})
 	w.mu.Unlock()
 	account, err := loadWarpAccount(warpAccountPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -184,17 +186,24 @@ func (w *warpOutbound) Start() error {
 			w.ready.Store(true)
 		}
 	}
-	go w.run(ctx, account)
+	go func() {
+		defer close(w.done)
+		w.run(ctx, account)
+	}()
 	return nil
 }
 
 func (w *warpOutbound) Close() error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.closed = true
-	if w.cancel != nil {
-		w.cancel()
+	cancel, done := w.cancel, w.done
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done // 等 run 退出，避免重载后新旧两个实例同时改共享状态
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.tunnel != nil {
 		common.Close(w.tunnel)
 		w.tunnel = nil
