@@ -1,0 +1,9 @@
+[Unit]
+Description=v2node nightly upgrade
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/v2node-upgrade
+TimeoutStartSec=3h
