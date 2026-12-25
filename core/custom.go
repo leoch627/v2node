@@ -43,7 +43,8 @@ func hasOutboundWithTag(list []*core.OutboundHandlerConfig, tag string) bool {
 	return false
 }
 
-func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
+// GetCustomConfig 的最后一个返回值非 nil 时表示已加入 WARP 规则，内容是各入站的 default_out 出站
+func GetCustomConfig(infos []*panel.NodeInfo, warp bool) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, map[string]string, error) {
 	//dns
 	queryStrategy := "UseIPv4v6"
 	if !hasPublicIPv6() {
@@ -232,13 +233,23 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 			}
 		}
 	}
+	var warpDefaultOut map[string]string
+	if warp {
+		rules, defaultOut, err := addWarpRules(coreRouterConfig.RuleList, infos)
+		if err != nil {
+			log.WithError(err).Warn("WARP: 规则加载失败，回国流量不走 WARP")
+		} else {
+			coreRouterConfig.RuleList = rules
+			warpDefaultOut = defaultOut
+		}
+	}
 	DnsConfig, err := coreDnsConfig.Build()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	RouterConfig, err := coreRouterConfig.Build()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return DnsConfig, coreOutboundConfig, RouterConfig, nil
+	return DnsConfig, coreOutboundConfig, RouterConfig, warpDefaultOut, nil
 }

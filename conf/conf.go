@@ -15,6 +15,13 @@ type Conf struct {
 	NodeConfigs []NodeConfig `mapstructure:"Nodes"`
 	PprofPort   int          `mapstructure:"PprofPort"`
 	Audit       *AuditConfig `mapstructure:"Audit"`
+	Warp        *WarpConfig  `mapstructure:"Warp"`
+}
+
+// WarpConfig 回国流量走 Cloudflare WARP（可选）。不配置时默认开启。
+type WarpConfig struct {
+	Enable   *bool  `mapstructure:"Enable"`   // 默认 true
+	Fallback string `mapstructure:"Fallback"` // WARP 不可用时："direct"（默认，按原出口）或 "block"（拦截）
 }
 
 // AuditConfig 审计上报配置（可选）。不配置或 Enable=false 时功能完全关闭。

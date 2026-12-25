@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
@@ -86,7 +87,8 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 		ErrorLog:  c.LogConfig.Output,
 	}
 	// Custom config
-	dnsConfig, outBoundConfig, routeConfig, err := GetCustomConfig(infos)
+	useGeoAssetDir()
+	dnsConfig, outBoundConfig, routeConfig, warpDefaultOut, err := GetCustomConfig(infos, warpEnabled(c.Warp))
 	if err != nil {
 		log.WithField("err", err).Panic("failed to build custom config")
 	}
@@ -124,6 +126,12 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	server, err := core.New(config)
 	if err != nil {
 		log.WithField("err", err).Panic("failed to create instance")
+	}
+	if warpDefaultOut != nil {
+		warp := newWarpOutbound(server, c.Warp, warpDefaultOut)
+		if err := warp.ohm.AddHandler(context.Background(), warp); err != nil {
+			log.WithField("err", err).Panic("failed to add warp outbound")
+		}
 	}
 	log.Info("Xray Core Version: ", core.Version())
 	return server
