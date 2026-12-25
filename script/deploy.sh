@@ -11,6 +11,9 @@
 # 回滚到上一次部署前的状态（恢复旧二进制/配置并重新启用旧后端）：
 #   bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) rollback
 #
+# 国内机器：脚本检测到本机公网 IP 在中国大陆时，自动用 https://gh-proxy.com/ 加速下载，不用加参数。
+# 但上面的命令本身要先能拉到脚本，国内请用 README 里带检测的写法。
+#
 # 流程：先下载、校验、准备好配置（旧服务照常跑）→ 备份 → 停旧后端、换二进制、启动 v2node（断流约 1~3 秒）
 # → 健康检查，启动失败自动回滚。旧后端（V2bX / XrayR）只停用不删除。
 set -uo pipefail
@@ -54,8 +57,12 @@ Audit（防滥用上报）:
 
 其他:
   --version TAG      安装指定 Release 版本（默认最新）
-  --gh-proxy PREFIX  GitHub 下载加速前缀，如 https://ghfast.top/（校验文件仍直连 GitHub 获取）
-  --trust-proxy      直连 GitHub 拿不到校验文件时，允许从加速前缀获取（加速站可同时篡改包和校验值）
+  --gh-proxy PREFIX  GitHub 下载加速前缀；不给时自动检测，国内 IP 用 https://gh-proxy.com/，国外直连。
+                     none = 不用加速。也可以用环境变量 GH_PROXY。
+                     校验值只从 GitHub 获取（SHA256SUMS，拿不到时用 api.github.com 的摘要），不经过加速站
+  --pkg-base URL     从面板下载程序包（面板生成的命令会自动带上），面板拿不到时再用 GitHub。
+                     必须是 https；校验值优先用 GitHub 的，GitHub 连不上时用面板给的
+  --trust-proxy      GitHub 和它的 API 都拿不到校验值时，允许从加速前缀获取（加速站可同时篡改包和校验值）
   --no-rollback      启动失败时不自动回滚（排查用）
   --dry-run          只下载校验并打印将写入的配置（密钥打码），不改动机器（rollback 不支持）
   --ready-timeout S  等待所有节点启动完成的秒数（默认 90）
@@ -69,7 +76,7 @@ EOF
 ACTION="install"
 API_HOST=""; API_KEY=""; NODE_IDS=""
 AUDIT_TOKEN=""; AUDIT_ENDPOINT=""; NO_AUDIT=0
-VERSION=""; GH_PROXY=""; TRUST_PROXY=0; AUTO_ROLLBACK=1; DRY_RUN=0; READY_TIMEOUT=90
+VERSION=""; GH_PROXY="${GH_PROXY:-}"; TRUST_PROXY=0; PKG_BASE=""; AUTO_ROLLBACK=1; DRY_RUN=0; READY_TIMEOUT=90
 
 need_arg() { [[ $# -ge 2 && -n "$2" ]] || die "参数 $1 需要一个值"; }
 while [[ $# -gt 0 ]]; do
@@ -82,7 +89,8 @@ while [[ $# -gt 0 ]]; do
         --audit-endpoint) need_arg "$@"; AUDIT_ENDPOINT="$2"; shift 2 ;;
         --no-audit)       NO_AUDIT=1; shift ;;
         --version)        need_arg "$@"; VERSION="$2"; shift 2 ;;
-        --gh-proxy)       need_arg "$@"; GH_PROXY="$2"; [[ "$GH_PROXY" == */ ]] || GH_PROXY="$GH_PROXY/"; shift 2 ;;
+        --gh-proxy)       need_arg "$@"; GH_PROXY="$2"; shift 2 ;;
+        --pkg-base)       need_arg "$@"; PKG_BASE="${2%/}"; [[ "$PKG_BASE" == https://* ]] || die "--pkg-base 必须是 https 地址"; shift 2 ;;
         --trust-proxy)    TRUST_PROXY=1; shift ;;
         --ready-timeout)  need_arg "$@"; READY_TIMEOUT="$2"; [[ "$2" =~ ^[0-9]+$ ]] || die "--ready-timeout 要是秒数"; shift 2 ;;
         --no-rollback)    AUTO_ROLLBACK=0; shift ;;
@@ -160,36 +168,99 @@ case "$(uname -m)" in
     *) die "不支持的架构: $(uname -m)（只发布了 amd64 / arm64）" ;;
 esac
 
+# 本机公网 IP 所在国家（两位代码），查不到输出空
+detect_country() {
+    local c
+    c="$(curl -fsS --connect-timeout 4 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p')"
+    [[ "$c" =~ ^[A-Z]{2}$ ]] || c="$(curl -fsS --connect-timeout 4 --max-time 6 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]')"
+    [[ "$c" =~ ^[A-Z]{2}$ ]] && echo "$c"
+    return 0
+}
+DEFAULT_GH_PROXY="https://gh-proxy.com/"
+BACKUP_GH_PROXY="https://ghproxy.net/"
+FALLBACK_PROXY=""   # 查不到国家时，直连失败改走的加速前缀
+PROXY_AUTO=0
+case "$GH_PROXY" in
+    none|off|direct) GH_PROXY="" ;;
+    "")
+        COUNTRY="$(detect_country)"
+        case "$COUNTRY" in
+            CN) GH_PROXY="$DEFAULT_GH_PROXY"; PROXY_AUTO=1; info "检测到国内 IP，GitHub 下载自动走 $GH_PROXY" ;;
+            "") FALLBACK_PROXY="$DEFAULT_GH_PROXY" ;;
+        esac ;;
+    http://*|https://*) [[ "$GH_PROXY" == */ ]] || GH_PROXY="$GH_PROXY/" ;;
+    *) die "--gh-proxy 要以 http:// 或 https:// 开头，或者用 none" ;;
+esac
+
+# gh_get URL 输出文件 [curl 参数…]：按线路依次尝试。国内镜像优先再直连，国外只直连，查不到国家先直连再镜像
+gh_get() {
+    local url="$1" out="$2" p; shift 2
+    local routes=("$GH_PROXY")
+    [[ $PROXY_AUTO -eq 1 ]] && routes+=("$BACKUP_GH_PROXY" "")
+    [[ -n "$FALLBACK_PROXY" ]] && routes+=("$FALLBACK_PROXY" "$BACKUP_GH_PROXY")
+    for p in "${routes[@]}"; do
+        curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 30 "$@" -o "$out" "$p$url" && { USED_PROXY="$p"; return 0; }
+        warn "下载失败: $p$url"
+    done
+    return 1
+}
+
+PANEL_TAG=""   # 面板能提供的版本
+if [[ -n "$PKG_BASE" ]]; then
+    PANEL_TAG="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 "$PKG_BASE/latest" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$PANEL_TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || { warn "面板没有返回可用版本，改用 GitHub"; PANEL_TAG=""; }
+    [[ -n "$VERSION" ]] || VERSION="$PANEL_TAG"
+fi
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(curl -fsSL --retry 2 "https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null)"
+    VERSION="$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null)"
     if [[ -z "$VERSION" ]]; then
         # API 限流时退回到跟随 releases/latest 跳转
-        VERSION="$(curl -fsSIL -o /dev/null -w '%{url_effective}' "${GH_PROXY}https://github.com/${REPO}/releases/latest" | sed -n 's#.*/tag/##p')"
+        VERSION="$(curl -fsSIL -o /dev/null --connect-timeout 15 --max-time 60 -w '%{url_effective}' "${GH_PROXY:-$FALLBACK_PROXY}https://github.com/${REPO}/releases/latest" | sed -n 's#.*/tag/##p')"
     fi
     [[ -n "$VERSION" ]] || die "获取最新版本失败，请用 --version 指定"
 fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-DL="${GH_PROXY}https://github.com/${REPO}/releases/download/${VERSION}"
+DIRECT="https://github.com/${REPO}/releases/download/${VERSION}"
+USED_PROXY=""
 info "下载 ${REPO} ${VERSION} (${ASSET})"
-curl -fL --retry 3 --connect-timeout 15 -# -o "$TMP/$ASSET" "$DL/$ASSET" || die "下载失败: $DL/$ASSET"
+PKG_FROM_PANEL=0
+if [[ -n "$PANEL_TAG" && "$PANEL_TAG" == "$VERSION" ]]; then
+    # 面板第一次提供新版本时要先从 GitHub 取，期间返回 503，--retry 会等它
+    if curl -fL --retry 8 --retry-delay 5 --connect-timeout 15 --speed-limit 1024 --speed-time 60 -# -o "$TMP/$ASSET" "$PKG_BASE/$VERSION/$ASSET"; then
+        PKG_FROM_PANEL=1; info "程序包由面板提供"
+    else
+        warn "从面板下载失败，改用 GitHub"
+    fi
+fi
+[[ $PKG_FROM_PANEL -eq 1 ]] || gh_get "$DIRECT/$ASSET" "$TMP/$ASSET" --retry 2 -# || die "下载失败: $DIRECT/$ASSET"
 
 # 校验文件直连 GitHub 获取，加速前缀只用来下载大文件，防止加速站同时篡改包和校验值
 fetch_sum() {
     local base="$1"
-    if curl -fsSL --retry 2 --connect-timeout 15 -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
+    if curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
         awk -v f="$ASSET" '$2==f || $2=="*"f {print $1}' "$TMP/SHA256SUMS"
-    elif curl -fsSL --retry 2 --connect-timeout 15 -o "$TMP/dgst" "$base/$ASSET.dgst" 2>/dev/null; then
+    elif curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 -o "$TMP/dgst" "$base/$ASSET.dgst" 2>/dev/null; then
         grep -iE '^SHA(2-)?256' "$TMP/dgst" | head -1 | awk '{print $NF}'
     fi
 }
-DIRECT="https://github.com/${REPO}/releases/download/${VERSION}"
+# github.com 连不上时，用 GitHub API 给出的文件摘要（国内通常能直连 api.github.com，同样不经过加速站）
+api_sum() {
+    curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${REPO}/releases/tags/${VERSION}" 2>/dev/null \
+        | jq -r --arg n "$ASSET" '.assets[]? | select(.name == $n) | .digest // empty' 2>/dev/null \
+        | sed -n 's/^sha256:\([0-9a-f]\{64\}\)$/\1/p'
+}
 expected="$(fetch_sum "$DIRECT")"
-if [[ -z "$expected" && -n "$GH_PROXY" ]]; then
-    [[ $TRUST_PROXY -eq 1 ]] || die "直连 GitHub 拿不到校验文件。确认加速站可信的话加 --trust-proxy 重试"
+[[ -n "$expected" ]] || expected="$(api_sum)"
+if [[ -z "$expected" && $PKG_FROM_PANEL -eq 1 ]]; then
+    info "连不上 GitHub，使用面板提供的校验值"
+    expected="$(fetch_sum "$PKG_BASE/$VERSION")"
+fi
+if [[ -z "$expected" && -n "$USED_PROXY" ]]; then
+    [[ $TRUST_PROXY -eq 1 ]] || die "从 GitHub 和 api.github.com 都拿不到校验值。稍后重试，或确认加速站可信后加 --trust-proxy"
     warn "校验文件改从加速前缀获取（--trust-proxy）"
-    expected="$(fetch_sum "$DL")"
+    expected="$(fetch_sum "$USED_PROXY$DIRECT")"
 fi
 [[ -n "$expected" ]] || die "拿不到 Release 校验文件（SHA256SUMS / .dgst），拒绝安装"
 actual="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
@@ -411,11 +482,11 @@ errs="$(journalctl -u v2node --since "$SINCE" --no-pager 2>/dev/null | grep -iE 
 for s in $ENABLED_OLD; do systemctl disable "$s" >/dev/null 2>&1 && info "已停用旧后端 $s（未删除，可回滚）"; done
 
 # 管理脚本（v2node update / log / restart …），指向 fork
-curl -fsSL --retry 2 -o "$TMP/v2node.sh" "${GH_PROXY}${RAW_BASE}/script/v2node.sh" \
+gh_get "${RAW_BASE}/script/v2node.sh" "$TMP/v2node.sh" -sS --retry 1 \
     && install -m 755 "$TMP/v2node.sh" /usr/bin/v2node || warn "管理脚本下载失败（不影响运行）"
 
 echo
 info "完成: ${REPO} ${VERSION} 正在运行"
 echo "  查看日志: journalctl -u v2node -f    状态: systemctl status v2node"
-echo "  一键升级: bash <(curl -fsSL ${RAW_BASE}/script/deploy.sh) upgrade"
-echo "  回滚:     bash <(curl -fsSL ${RAW_BASE}/script/deploy.sh) rollback   （备份在 $BK）"
+echo "  一键升级: v2node update"
+echo "  回滚:     bash <(curl -fsSL ${USED_PROXY}${RAW_BASE}/script/deploy.sh) rollback   （备份在 $BK）"

@@ -106,8 +106,39 @@ before_show_menu() {
     show_menu
 }
 
+# 从 fork 仓库下载脚本到 $2：国内 IP 先走 gh-proxy.com 再直连，国外直连，查不到国家先直连再走镜像。
+# 环境变量 GH_PROXY 可指定其他前缀，none = 不用加速
+fetch_script() {
+    local url="https://raw.githubusercontent.com/leoch627/v2node/main/script/$1" c p mirrors=("https://gh-proxy.com/" "https://ghproxy.net/")
+    local routes=("")
+    case "${GH_PROXY:-}" in
+        none|off|direct) ;;
+        "")
+            c="$(curl -fsS --connect-timeout 4 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p')"
+            [[ "$c" =~ ^[A-Z]{2}$ ]] || c="$(curl -fsS --connect-timeout 4 --max-time 6 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]')"
+            case "$c" in
+                CN) routes=("${mirrors[@]}" "") ;;
+                [A-Z][A-Z]) ;;
+                *) routes=("" "${mirrors[@]}") ;;
+            esac ;;
+        *) routes=("${GH_PROXY%/}/") ;;
+    esac
+    for p in "${routes[@]}"; do
+        curl -fsSL --connect-timeout 10 --max-time 60 -o "$2" "$p$url" && return 0
+    done
+    return 1
+}
+
+run_deploy() {
+    local f rc
+    f="$(mktemp)" || return 1
+    if fetch_script deploy.sh "$f"; then bash "$f" "$@"; rc=$?; else echo -e "${red}下载部署脚本失败，请检查本机能否连接 Github${plain}"; rc=1; fi
+    rm -f "$f"
+    return $rc
+}
+
 install() {
-    bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) install
+    run_deploy install
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +154,7 @@ update() {
     else
         version=$2
     fi
-    if [[ -n "$version" ]]; then bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade --version "$version"; else bash <(curl -fsSL https://raw.githubusercontent.com/leoch627/v2node/main/script/deploy.sh) upgrade; fi
+    if [[ -n "$version" ]]; then run_deploy upgrade --version "$version"; else run_deploy upgrade; fi
     if [[ $? == 0 ]]; then
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
@@ -307,8 +338,9 @@ show_log() {
 }
 
 update_shell() {
-    curl -fsSL -o /usr/bin/v2node https://raw.githubusercontent.com/leoch627/v2node/main/script/v2node.sh
-    if [[ $? != 0 ]]; then
+    # 先下载到临时文件再替换，下载失败或中断不会弄坏正在用的脚本
+    if ! fetch_script v2node.sh /usr/bin/v2node.new || ! mv -f /usr/bin/v2node.new /usr/bin/v2node; then
+        rm -f /usr/bin/v2node.new
         echo ""
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
         before_show_menu
