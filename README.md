@@ -40,6 +40,27 @@ Audit 在面板 扩展设置 → v2node 部署与审计 里开启后随节点配
 发版：推 `v*` 标签，自建 runner 上的 `Build and Release` 会用 `script/build-release.sh` 构建并发布。
 也可以本地 `script/build-release.sh v0.4.2-audit.1 dist` 后手动上传 `dist/*`。
 
+### 回国流量走 WARP（默认开启）
+
+`geosite:cn` 和 `geoip:cn` 的流量默认经 Cloudflare WARP 出去，国内网站看到的是 Cloudflare 的 IP。不需要面板路由规则，也不用装 WARP 客户端。
+
+- 首次启动时自动注册，每台机器一个账号，保存在 `/etc/v2node/warp.json`（删掉后重启会重新注册，不要在多台机器之间复制）。
+- 面板里的 `block` / `route` 规则优先；`default_out` 排在 WARP 之后。
+- 每 30 秒探测一次。WARP 连不上时回国流量走原来的出口，恢复后自动切回。
+- 节点出口在中国大陆，或缺少 geo 文件时，自动不启用。
+- 只按域名和直接访问的 IP 匹配；不在 `geosite:cn` 里、但解析到国内 IP 的域名仍走原出口。
+
+需要改默认行为时，在 `/etc/v2node/config.json` 顶层加：
+
+```json
+"Warp": { "Enable": true, "Fallback": "direct" }
+```
+
+| 字段 | 说明 | 默认 |
+| --- | --- | --- |
+| `Enable` | 设为 `false` 关闭 | `true` |
+| `Fallback` | WARP 不可用时：`direct` 走原出口，`block` 拦截（不暴露节点 IP，但国内网站会打不开） | `direct` |
+
 ### 上游一键安装（无 Audit）
 
 ```
