@@ -21,17 +21,21 @@ fetch_deploy() {
 }
 SAVED=/usr/local/lib/v2node-deploy.sh # 最近一次升级用的脚本，回滚时不依赖网络
 
+# 升级和回滚互斥；控制机断线后靠 status 的 busy 判断节点上是否还在升级
+exec 8>/run/v2node-agent.lock
 case "${action:-}" in
 status)
-    echo "version=$(cur_version) active=$(systemctl is-active v2node) ports=$(listen_ports) now=$(date +%s)"
+    busy=0; flock -n 8 || busy=1
+    echo "version=$(cur_version) active=$(systemctl is-active v2node) ports=$(listen_ports) now=$(date +%s) busy=$busy"
     ;;
 upgrade)
     [[ "$arg" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-audit\.[0-9]+$ ]] || { echo "bad version" >&2; exit 2; }
+    flock -w 5 8 || { echo "正在升级" >&2; exit 1; }
     tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
     fetch_deploy "$arg" "$tmp" || { echo "下载 deploy.sh 失败" >&2; exit 1; }
     install -m 700 "$tmp" "$SAVED"
     # 输出含节点 ID 和面板地址，只留在本机
-    ( umask 077; bash "$tmp" upgrade --version "$arg" >/var/log/v2node-upgrade.log 2>&1 )
+    ( umask 077; bash "$tmp" upgrade --version "$arg" >/var/log/v2node-upgrade.log 2>&1 8>&- )
     rc=$?
     [[ $rc -eq 0 ]] || { grep -a '\[错误\]' /var/log/v2node-upgrade.log | tail -1; exit "$rc"; }
     ;;
@@ -47,8 +51,9 @@ check)
     echo "version=$(cur_version) active=active ports=$(listen_ports)"
     ;;
 rollback)
+    flock -w 300 8 || { echo "正在升级" >&2; exit 1; }
     if [[ ! -f "$SAVED" ]]; then fetch_deploy main "$SAVED" || { rm -f "$SAVED"; echo "下载 deploy.sh 失败" >&2; exit 1; }; fi
-    bash "$SAVED" rollback >>/var/log/v2node-upgrade.log 2>&1 || { echo "回滚失败" >&2; exit 1; }
+    bash "$SAVED" rollback >>/var/log/v2node-upgrade.log 2>&1 8>&- || { echo "回滚失败" >&2; exit 1; }
     systemctl is-active --quiet v2node || { echo "回滚后服务没在运行"; exit 1; }
     echo "version=$(cur_version)"
     ;;
