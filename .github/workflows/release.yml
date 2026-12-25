@@ -25,7 +25,7 @@ jobs:
     runs-on: self-hosted
     # 自建 runner：fork 来的 PR 不在本机跑
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -52,7 +52,7 @@ jobs:
     runs-on: self-hosted
     needs: build
     if: github.ref_type == 'tag'
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
@@ -73,7 +73,7 @@ jobs:
     runs-on: self-hosted
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    timeout-minutes: 30
+    timeout-minutes: 60
     concurrency: auto-release
     permissions:
       contents: write

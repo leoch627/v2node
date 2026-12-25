@@ -5,7 +5,7 @@ set -euo pipefail
 UPSTREAM="${UPSTREAM:-https://github.com/wyx2685/v2node}"
 git fetch -q "$UPSTREAM" 'refs/tags/v*:refs/tags/v*' 2>/dev/null || true
 last="$(git tag --merged HEAD --list 'v*-audit.*' --sort=-creatordate | head -1)"
-if [[ -n "$last" ]] && git diff --quiet "$last" HEAD -- '*.go' go.mod go.sum script/build-release.sh; then
+if [[ -n "$last" ]] && git diff --quiet "$last" HEAD -- '*.go' go.mod go.sum; then
     echo "tag="; exit 0
 fi
 base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-audit.*' HEAD)"

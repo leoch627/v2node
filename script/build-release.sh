@@ -16,8 +16,11 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 
 mkdir -p "$WORK/geo"
 for f in geoip geosite; do
-    curl -fsSL --retry 3 -o "$WORK/geo/$f.dat" \
-        "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/$f.dat"
+    # GitHub 偶尔连续返回 503，多等一会儿；raw 不行再从 Release 下载同一份文件
+    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 15 --max-time 300 -o "$WORK/geo/$f.dat" \
+        "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/$f.dat" ||
+    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 15 --max-time 300 -o "$WORK/geo/$f.dat" \
+        "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$f.dat"
 done
 
 # GOARCH:产物名（与上游 friendly-filenames 一致）
