@@ -12,6 +12,7 @@ set -uo pipefail
 CONF="${CONF:-/etc/v2node-upgrade}"
 STATE="${STATE:-/var/lib/v2node-upgrade}"
 API="${API:-https://api.github.com/repos/leoch627/v2node/releases/latest}"
+LATEST="${LATEST:-https://github.com/leoch627/v2node/releases/latest}"
 SSH="${SSH:-ssh}"
 CANARY_WAIT="${CANARY_WAIT:-600}"; NODE_WAIT="${NODE_WAIT:-60}"; RETRY_WAIT="${RETRY_WAIT:-20}"
 
@@ -38,7 +39,9 @@ query() {
 }
 field() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" <<<"$2"; }
 
+# API 匿名额度按出口 IP 算（60 次/小时），共享 IP 的控制机会碰上 403，取不到时改看 releases/latest 跳转到哪个版本
 target="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$API" | grep -m1 '"tag_name"' | sed 's/.*: *"\([^"]*\)".*/\1/')"
+[[ -n "$target" ]] || target="$(curl -fsSIL -o /dev/null --retry 3 --connect-timeout 15 --max-time 60 -w '%{url_effective}' "$LATEST" | sed -n 's#.*/tag/##p')"
 [[ "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-audit\.[0-9]+$ ]] || { notify "v2node 自动升级：查不到最新版本，今晚没有升级。"; exit 1; }
 if grep -qxF "$target" "$STATE/bad" 2>/dev/null; then log "$target 之前升级失败过，等下一个版本"; exit 0; fi
 
