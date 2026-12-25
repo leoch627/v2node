@@ -13,7 +13,7 @@ CONF="${CONF:-/etc/v2node-upgrade}"
 STATE="${STATE:-/var/lib/v2node-upgrade}"
 API="${API:-https://api.github.com/repos/leoch627/v2node/releases/latest}"
 SSH="${SSH:-ssh}"
-CANARY_WAIT="${CANARY_WAIT:-600}"; NODE_WAIT="${NODE_WAIT:-60}"
+CANARY_WAIT="${CANARY_WAIT:-600}"; NODE_WAIT="${NODE_WAIT:-60}"; RETRY_WAIT="${RETRY_WAIT:-20}"
 
 mkdir -p "$STATE"
 exec 9>"$STATE/lock"; flock -n 9 || { echo "上一次还没跑完"; exit 0; }
@@ -21,45 +21,76 @@ log() { echo "$(date '+%F %T') $*"; }
 notify() { log "$1"; [[ -x "$CONF/notify" ]] && { printf '%s\n' "$1" | "$CONF/notify" || log "通知发送失败"; }; }
 node() { # node <主机> <端口> <命令...>
     local h="$1" p="$2"; shift 2
-    timeout 600 "$SSH" -n -i "$CONF/id_ed25519" -p "$p" -o BatchMode=yes -o IdentitiesOnly=yes \
+    timeout 900 "$SSH" -n -i "$CONF/id_ed25519" -p "$p" -o BatchMode=yes -o IdentitiesOnly=yes \
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$CONF/known_hosts" \
         -o ConnectTimeout=15 -o ServerAliveInterval=15 "root@$h" "$*"
 }
+lost() { [[ $1 -eq 255 || $1 -eq 124 ]]; } # ssh 断线或超时，不代表新版本有问题
+# 只读命令断线时重试
+query() {
+    local rc i
+    for i in 1 2 3; do
+        node "$@"; rc=$?
+        lost $rc || return $rc
+        [[ $i -eq 3 ]] || sleep "$RETRY_WAIT"
+    done
+    return $rc
+}
 field() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" <<<"$2"; }
 
-target="$(curl -fsSL --retry 3 "$API" | grep -m1 '"tag_name"' | sed 's/.*: *"\([^"]*\)".*/\1/')"
+target="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$API" | grep -m1 '"tag_name"' | sed 's/.*: *"\([^"]*\)".*/\1/')"
 [[ "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-audit\.[0-9]+$ ]] || { notify "v2node 自动升级：查不到最新版本，今晚没有升级。"; exit 1; }
 if grep -qxF "$target" "$STATE/bad" 2>/dev/null; then log "$target 之前升级失败过，等下一个版本"; exit 0; fi
 
 done_nodes=(); down=(); canary=1
-while read -r name host port _; do
+while read -r name host port _ || [[ -n "${name:-}" ]]; do
     [[ -z "${name:-}" || "$name" == \#* ]] && continue
     port="${port:-22}"
-    if ! before="$(node "$host" "$port" status)"; then log "$name 连不上"; down+=("$name"); continue; fi
+    if ! before="$(query "$host" "$port" status)"; then log "$name 连不上"; down+=("$name"); continue; fi
     old="$(field version "$before")"
     [[ "$old" == "$target" ]] && continue
     since="$(field now "$before")" # 用节点自己的时钟
     log "$name: $old -> $target"
-    err=""; rolled=1
-    if ! out="$(node "$host" "$port" upgrade "$target" 2>&1)"; then
-        # deploy.sh 启动失败会自己回滚；这里只看服务是否已恢复旧版
-        err="升级失败：${out##*$'\n'}"
-        now="$(node "$host" "$port" status)"
-        [[ "$(field active "$now")" == active && "$(field version "$now")" == "$old" ]] || rolled=0
-    else
+    err=""; net=0; rolled=1 # net=1：网络问题，不算版本有问题，明晚重试
+    out="$(node "$host" "$port" upgrade "$target" 2>&1)"; rc=$?
+    if [[ $rc -ne 0 ]]; then
+        # 断线时节点上的升级会继续跑完，等它结束再看结果
+        now=""
+        for _ in $(seq 1 30); do
+            now="$(query "$host" "$port" status)"
+            [[ -n "$now" && "$(field busy "$now")" != 1 ]] && break
+            sleep "$RETRY_WAIT"
+        done
+        if lost $rc && [[ "$(field version "$now")" == "$target" ]]; then
+            log "$name: 升级时断线，但已装好"
+        else
+            err="升级失败：${out##*$'\n'}"
+            lost $rc && err="升级时连接中断"
+            if lost $rc || [[ "$out" == *下载* || "$out" == *校验* || "$out" == *获取最新版本* ]]; then net=1; fi
+            # deploy.sh 启动失败会自己回滚；这里只看服务是否已恢复旧版
+            [[ "$(field active "$now")" == active && "$(field version "$now")" == "$old" ]] || rolled=0
+        fi
+    fi
+    if [[ -z "$err" ]]; then
         wait=$NODE_WAIT; [[ $canary -eq 1 ]] && wait=$CANARY_WAIT
         sleep "$wait"
-        if ! after="$(node "$host" "$port" check "$since" 2>&1)"; then err="升级后检查不通过：${after##*$'\n'}"
+        after="$(query "$host" "$port" check "$since" 2>&1)"; rc=$?
+        if lost $rc; then
+            # 连不上就没法判断好坏，也没法回滚；停下，明晚接着升其余的
+            notify "v2node 自动升级到 $target 中途停止：$name 已装上新版，但之后连不上，无法检查，请看一下这台。
+已升级成功：${done_nodes[*]:-无}。其余节点没有动，明晚会再试。"
+            exit 1
+        elif [[ $rc -ne 0 ]]; then err="升级后检查不通过：${after##*$'\n'}"
         elif [[ "$(field version "$after")" != "$target" ]]; then err="升级后版本不对"
         elif [[ "$(field ports "$after")" -lt "$(field ports "$before")" ]]; then err="升级后监听端口变少"
         fi
         if [[ -n "$err" ]]; then node "$host" "$port" rollback >/dev/null 2>&1 || rolled=0; fi
     fi
     if [[ -n "$err" ]]; then
-        # 下载失败是网络问题，明晚重试；其他情况这个版本不再重试
         retry="明晚会再试"
-        [[ "$err" == *下载* ]] || { echo "$target" >> "$STATE/bad"; retry="这个版本不会再重试"; }
-        r="已回滚到 $old"; [[ $rolled -eq 1 ]] || r="回滚没有成功，请尽快检查这台"
+        [[ $net -eq 1 ]] || { echo "$target" >> "$STATE/bad"; retry="这个版本不会再重试"; }
+        r="已回滚到 $old"; [[ $net -eq 1 ]] && r="这台仍在旧版 $old 上正常运行"
+        [[ $rolled -eq 1 ]] || r="没有恢复到旧版，请尽快检查这台"
         notify "v2node 自动升级到 $target 出错，已停止。
 $name：$err。$r。
 已升级成功：${done_nodes[*]:-无}。其余节点没有动，$retry。"
