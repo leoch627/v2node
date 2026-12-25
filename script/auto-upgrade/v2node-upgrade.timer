@@ -1,0 +1,9 @@
+[Unit]
+Description=v2node nightly upgrade at 02:00 Taipei
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Taipei
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
