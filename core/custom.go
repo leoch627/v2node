@@ -44,7 +44,7 @@ func hasOutboundWithTag(list []*core.OutboundHandlerConfig, tag string) bool {
 }
 
 // GetCustomConfig 的最后一个返回值非 nil 时表示已加入 WARP 规则，内容是各入站的 default_out 出站
-func GetCustomConfig(infos []*panel.NodeInfo, warp bool) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, map[string]string, error) {
+func GetCustomConfig(infos []*panel.NodeInfo, warp, blockBT bool) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, map[string]string, error) {
 	//dns
 	queryStrategy := "UseIPv4v6"
 	if !hasPublicIPv6() {
@@ -78,6 +78,15 @@ func GetCustomConfig(infos []*panel.NodeInfo, warp bool) (*dns.Config, []*core.O
 	coreRouterConfig := &coreConf.RouterConfig{
 		RuleList:       []json.RawMessage{dnsRule},
 		DomainStrategy: &domainStrategy,
+	}
+
+	if blockBT {
+		// 放在最前面、不限入站：面板的 route / default_out 和 WARP 规则都不能绕过
+		btRule, _ := json.Marshal(map[string]interface{}{
+			"protocol":    []string{"bittorrent"},
+			"outboundTag": "block",
+		})
+		coreRouterConfig.RuleList = append([]json.RawMessage{btRule}, coreRouterConfig.RuleList...)
 	}
 
 	for _, info := range infos {

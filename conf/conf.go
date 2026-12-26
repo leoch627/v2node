@@ -16,6 +16,12 @@ type Conf struct {
 	PprofPort   int          `mapstructure:"PprofPort"`
 	Audit       *AuditConfig `mapstructure:"Audit"`
 	Warp        *WarpConfig  `mapstructure:"Warp"`
+	BlockBT     *bool        `mapstructure:"BlockBT"` // 屏蔽 BitTorrent，默认 true
+}
+
+// BlockBTEnabled 不配置时默认屏蔽 BT
+func (p *Conf) BlockBTEnabled() bool {
+	return p.BlockBT == nil || *p.BlockBT
 }
 
 // WarpConfig 回国流量走 Cloudflare WARP（可选）。不配置时默认开启。

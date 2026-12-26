@@ -88,7 +88,7 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	}
 	// Custom config
 	useGeoAssetDir()
-	dnsConfig, outBoundConfig, routeConfig, warpDefaultOut, err := GetCustomConfig(infos, warpEnabled(c.Warp))
+	dnsConfig, outBoundConfig, routeConfig, warpDefaultOut, err := GetCustomConfig(infos, warpEnabled(c.Warp), c.BlockBTEnabled())
 	if err != nil {
 		log.WithField("err", err).Panic("failed to build custom config")
 	}

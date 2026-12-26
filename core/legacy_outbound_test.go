@@ -28,7 +28,7 @@ func TestCustomOutboundFormats(t *testing.T) {
 			node := &panel.NodeInfo{Tag: "t", Common: &panel.CommonNode{
 				Routes: []panel.Route{{Id: 1, Match: match, Action: action, ActionValue: &raw}},
 			}}
-			_, outbounds, _, _, err := GetCustomConfig([]*panel.NodeInfo{node}, false)
+			_, outbounds, _, _, err := GetCustomConfig([]*panel.NodeInfo{node}, false, false)
 			if err != nil {
 				t.Fatalf("%s/%s: %v", name, action, err)
 			}
