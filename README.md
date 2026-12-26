@@ -61,6 +61,14 @@ Audit 在面板 扩展设置 → v2node 部署与审计 里开启后随节点配
 | `Enable` | 设为 `false` 关闭 | `true` |
 | `Fallback` | WARP 不可用时：`direct` 走原出口，`block` 拦截（不暴露节点 IP，但国内网站会打不开） | `direct` |
 
+### 屏蔽 BT（默认开启）
+
+所有入站默认拦截 BitTorrent，不需要面板路由规则，优先级高于面板规则和 WARP。能识别：BT 握手、uTP 建连、DHT、UDP tracker、HTTP tracker。
+
+识别不了握手加密的 BT 和 HTTPS tracker，所以拦不全。
+
+需要放行时，在 `/etc/v2node/config.json` 顶层加 `"BlockBT": false`。
+
 ### 上游一键安装（无 Audit）
 
 ```
