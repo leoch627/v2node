@@ -20,7 +20,7 @@ type Controller struct {
 	tag                     string
 	limiter                 *limiter.Limiter
 	userList                []panel.UserInfo
-	aliveMap                map[int]int
+	aliveMap                *panel.AliveMap
 	conf                    *conf.NodeConfig
 	info                    *panel.NodeInfo
 	nodeInfoMonitorPeriodic *task.Task
@@ -69,7 +69,8 @@ func (c *Controller) Start(x *core.V2Core) error {
 	c.tag = node.Tag
 
 	// add limiter
-	l := limiter.AddLimiter(c.info.Type, c.tag, c.userList, c.aliveMap)
+	l := limiter.AddLimiter(c.info.Type, c.tag, c.userList, c.aliveMap.Alive)
+	l.SetAlive(c.aliveMap)
 	c.limiter = l
 	if node.Security == panel.Tls {
 		err = c.requestCert()

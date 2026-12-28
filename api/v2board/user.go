@@ -30,6 +30,10 @@ type UserListBody struct {
 
 type AliveMap struct {
 	Alive map[int]int `json:"alive"`
+	// NetLimit 面板按网段限制同时在线（执行模式）：节点只按 Allow 判断，不再用 Alive 的数字拒绝
+	NetLimit bool `json:"net_limit"`
+	// Allow 名额已满的用户：uid → 协议族（"4"/"6"）→ 仍可新建连接的网段。没有出现的用户或协议族不限制
+	Allow map[int]map[string][]string `json:"allow"`
 }
 
 // GetUserList will pull user from v2board
@@ -92,9 +96,10 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	return userlist.Users, nil
 }
 
-// GetUserAlive will fetch the alive_ip count for users
-func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
+// GetUserAlive will fetch the alive_ip count for users.
+// 取不到或解析失败时返回空数据，即不拒绝任何人
+func (c *Client) GetUserAlive(ctx context.Context) (*AliveMap, error) {
+	c.AliveMap = &AliveMap{Alive: make(map[int]int)}
 	const path = "/api/v1/server/UniProxy/alivelist"
 	r, err := c.client.R().
 		SetContext(ctx).
@@ -104,20 +109,18 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+		return c.AliveMap, nil
 	}
 	if r == nil || r.RawResponse == nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+		return c.AliveMap, nil
 	}
 	defer r.RawResponse.Body.Close()
 	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
 		fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
+		c.AliveMap = &AliveMap{Alive: make(map[int]int)}
 	}
 
-	return c.AliveMap.Alive, nil
+	return c.AliveMap, nil
 }
 
 type UserTraffic struct {

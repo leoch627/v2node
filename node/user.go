@@ -38,18 +38,9 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 			"err": err,
 		}).Info("Get online device failed")
 	} else if len(*onlineDevice) > 0 {
-		var result []panel.OnlineUser
-		var nocountUID = make(map[int]struct{})
-		for _, traffic := range userTraffic {
-			total := traffic.Upload + traffic.Download
-			if total < int64(devicemin*1000) {
-				nocountUID[traffic.UID] = struct{}{}
-			}
-		}
-		for _, online := range *onlineDevice {
-			if _, ok := nocountUID[online.UID]; !ok {
-				result = append(result, online)
-			}
+		result := *onlineDevice
+		if devicemin > 0 {
+			result = filterLowTraffic(result, userTraffic, c.server.GetUserPendingTraffic(c.tag), int64(devicemin)*1000)
 		}
 		data := make(map[int][]string)
 		for _, onlineuser := range result {
@@ -72,6 +63,25 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 	}
 
 	return nil
+}
+
+// filterLowTraffic 只保留流量达到 min 字节的在线用户。低于上报门槛的用户不在 reported 里，按 pending 中的累计流量判断
+func filterLowTraffic(online []panel.OnlineUser, reported []panel.UserTraffic, pending map[int]int64, min int64) []panel.OnlineUser {
+	total := make(map[int]int64, len(reported))
+	for _, t := range reported {
+		total[t.UID] = t.Upload + t.Download
+	}
+	var result []panel.OnlineUser
+	for _, o := range online {
+		n, ok := total[o.UID]
+		if !ok {
+			n = pending[o.UID]
+		}
+		if n >= min {
+			result = append(result, o)
+		}
+	}
+	return result
 }
 
 func compareUserList(old, new []panel.UserInfo) (deleted, added, modified []panel.UserInfo) {
