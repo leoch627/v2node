@@ -2,8 +2,10 @@ package limiter
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -21,14 +23,14 @@ func Init() {
 }
 
 type Limiter struct {
-	Nodetype      string         // Node type, e.g. "v2ray", "trojan", "shadowsocks"
-	SpeedLimit    int            // Node speed limit in Mbps
-	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline *sync.Map      // Key: Ip, value: Uid
-	UUIDtoUID     map[string]int // Key: UUID, value: Uid
-	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
-	SpeedLimiter  *sync.Map      // key: TagUUID, value: *DynamicBucket
-	AliveList     map[int]int    // Key: Uid, value: alive_ip
+	Nodetype      string                        // Node type, e.g. "v2ray", "trojan", "shadowsocks"
+	SpeedLimit    int                           // Node speed limit in Mbps
+	UserOnlineIP  *sync.Map                     // Key: TagUUID, value: {Key: Ip, value: Uid}
+	OldUserOnline atomic.Pointer[sync.Map]      // Key: Ip, value: Uid
+	UUIDtoUID     map[string]int                // Key: UUID, value: Uid
+	UserLimitInfo *sync.Map                     // Key: TagUUID value: UserLimitInfo
+	SpeedLimiter  *sync.Map                     // key: TagUUID, value: *DynamicBucket
+	alive         atomic.Pointer[aliveSnapshot] // 面板下发的在线数据，整体替换，见 SetAlive
 
 	// mu 保护 UserLimitInfo 中的限速字段（SpeedLimit/DeviceLimit/DynamicSpeedLimit/ExpireTime）
 	// 以及限速桶的创建/更新/移除，避免到期清理、下发限速、面板用户更新之间互相覆盖。
@@ -54,9 +56,9 @@ func AddLimiter(nodetype string, tag string, users []panel.UserInfo, aliveList m
 		UserOnlineIP:  new(sync.Map),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
-		AliveList:     aliveList,
-		OldUserOnline: new(sync.Map),
 	}
+	l.OldUserOnline.Store(new(sync.Map))
+	l.SetAlive(&panel.AliveMap{Alive: aliveList})
 	uuidmap := make(map[string]int)
 	for i := range users {
 		uuidmap[users[i].Uuid] = users[i].Id
@@ -132,7 +134,6 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 			v.(*rate.DynamicBucket).Update(0)
 		}
 		delete(l.UUIDtoUID, deleted[i].Uuid)
-		delete(l.AliveList, deleted[i].Id)
 	}
 	for i := range modified {
 		if v, ok := l.UserLimitInfo.Load(format.UserTag(tag, modified[i].Uuid)); ok {
@@ -331,19 +332,29 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool, always
 	deviceLimit = u.DeviceLimit
 	uid = u.UID
 	l.mu.Unlock()
-	if noUDPsource || l.Nodetype == "hysteria2" || l.Nodetype == "tuic" {
+	alive := l.alive.Load()
+	addr, err := netip.ParseAddr(ip)
+	if err == nil && !alive.allowed(uid, addr) {
+		return nil, true
+	}
+	// 所有来源都计入在线；按数字拒绝只用于面板未启用按网段限制、且来源不是普通 UDP 的连接（与原有行为一致）
+	if alive.netLimit || !(noUDPsource || l.Nodetype == "hysteria2" || l.Nodetype == "tuic") {
+		deviceLimit = 0
+	}
+	if err == nil {
+		oldUserOnline := l.OldUserOnline.Load()
 		// Store online user for device limit
 		newipMap := new(sync.Map)
 		newipMap.Store(ip, uid)
-		aliveIp := l.AliveList[uid]
+		aliveIp := alive.count[uid]
 		// If any device is online
 		if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
 			oldipMap := v.(*sync.Map)
 			// If this is a new ip
 			if _, loaded := oldipMap.LoadOrStore(ip, uid); !loaded {
-				if v, loaded := l.OldUserOnline.Load(ip); loaded {
+				if v, loaded := oldUserOnline.Load(ip); loaded {
 					if v.(int) == uid {
-						l.OldUserOnline.Delete(ip)
+						oldUserOnline.Delete(ip)
 					}
 				} else if deviceLimit > 0 {
 					if deviceLimit <= aliveIp {
@@ -352,9 +363,9 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool, always
 					}
 				}
 			}
-		} else if v, ok := l.OldUserOnline.Load(ip); ok {
+		} else if v, ok := oldUserOnline.Load(ip); ok {
 			if v.(int) == uid {
-				l.OldUserOnline.Delete(ip)
+				oldUserOnline.Delete(ip)
 			}
 		} else {
 			if deviceLimit > 0 {
@@ -397,14 +408,15 @@ func (l *Limiter) speedBucket(taguuid string, alwaysBucket bool) *rate.DynamicBu
 
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 	var onlineUser []panel.OnlineUser
-	l.OldUserOnline = new(sync.Map)
+	oldUserOnline := new(sync.Map)
+	l.OldUserOnline.Store(oldUserOnline)
 	l.UserOnlineIP.Range(func(key, value interface{}) bool {
 		taguuid := key.(string)
 		ipMap := value.(*sync.Map)
 		ipMap.Range(func(key, value interface{}) bool {
 			uid := value.(int)
 			ip := key.(string)
-			l.OldUserOnline.Store(ip, uid)
+			oldUserOnline.Store(ip, uid)
 			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
 			return true
 		})

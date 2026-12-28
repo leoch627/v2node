@@ -101,6 +101,23 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 	return nil, nil
 }
 
+// GetUserPendingTraffic 返回各用户尚未上报的累计流量（低于上报门槛、留在计数器里的部分）
+func (vc *V2Core) GetUserPendingTraffic(tag string) map[int]int64 {
+	pending := make(map[int]int64)
+	vc.users.mapLock.RLock()
+	defer vc.users.mapLock.RUnlock()
+	if v, ok := vc.dispatcher.Counter.Load(tag); ok {
+		v.(*counter.TrafficCounter).Counters.Range(func(key, value interface{}) bool {
+			if uid := vc.users.uidMap[key.(string)]; uid != 0 {
+				traffic := value.(*counter.TrafficStorage)
+				pending[uid] = traffic.UpCounter.Load() + traffic.DownCounter.Load()
+			}
+			return true
+		})
+	}
+	return pending
+}
+
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	v.users.mapLock.Lock()
 	defer v.users.mapLock.Unlock()
